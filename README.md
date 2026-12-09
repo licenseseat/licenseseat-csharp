@@ -459,11 +459,15 @@ catch (ApiException ex)
 
 Common error codes:
 - `license_not_found` - Invalid license key
-- `license_expired` - License has expired
-- `license_suspended` - License is suspended
+- `expired` - License has expired
+- `revoked` - License has been revoked
+- `suspended` - License is suspended
+- `not_active` - License is not active (for example pending or canceled)
 - `seat_limit_exceeded` - All seats are in use
 - `device_not_activated` - Device not activated for this license
-- `invalid_api_key` - Invalid API key
+- `rate_limit_exceeded` - Too many requests (HTTP 429)
+
+An invalid or missing API key is HTTP 401 (`ex.StatusCode`); its body is `{ "error": "invalid_token", "message": "..." }` (or `missing_token`, `expired_key`, `revoked_key`), and a key without the needed scope is a 403 with `"error": "missing_scope"`.
 
 ## Heartbeat
 
