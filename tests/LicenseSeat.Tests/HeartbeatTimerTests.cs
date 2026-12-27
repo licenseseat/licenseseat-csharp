@@ -10,9 +10,17 @@ public class HeartbeatTimerTests
     private sealed class MockHttpClient : IHttpClientAdapter
     {
         private Func<string, string, HttpResponse>? _postHandler;
+        private readonly TaskCompletionSource<bool> _heartbeatsReceived =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly int _expectedHeartbeats;
         private int _heartbeatCount;
 
-        public int HeartbeatCount => _heartbeatCount;
+        public MockHttpClient(int expectedHeartbeats = 1) => _expectedHeartbeats = expectedHeartbeats;
+
+        public int HeartbeatCount => Volatile.Read(ref _heartbeatCount);
+
+        // A busy worker pool can delay timer callbacks. Wait for the requests themselves.
+        public Task<bool> WaitForHeartbeatsAsync() => _heartbeatsReceived.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
         public void SetupPost(Func<string, string, HttpResponse> handler) => _postHandler = handler;
 
@@ -22,9 +30,9 @@ public class HeartbeatTimerTests
         public Task<HttpResponse> PostAsync(string url, string jsonBody, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (url.Contains("/heartbeat"))
+            if (url.Contains("/heartbeat") && Interlocked.Increment(ref _heartbeatCount) == _expectedHeartbeats)
             {
-                Interlocked.Increment(ref _heartbeatCount);
+                _heartbeatsReceived.TrySetResult(true);
             }
             var response = _postHandler?.Invoke(url, jsonBody) ?? new HttpResponse(200, "{}");
             return Task.FromResult(response);
@@ -78,7 +86,7 @@ public class HeartbeatTimerTests
     [Fact]
     public async Task HeartbeatTimer_StartsOnActivation()
     {
-        var mockHttp = new MockHttpClient();
+        var mockHttp = new MockHttpClient(expectedHeartbeats: 2);
         mockHttp.SetupPost((url, body) =>
         {
             if (url.Contains("/activate")) return new HttpResponse(200, ActivationJson);
@@ -91,8 +99,7 @@ public class HeartbeatTimerTests
         using var client = new LicenseSeatClient(options, mockHttp);
         await client.ActivateAsync("TEST-KEY");
 
-        // Wait for at least 2 heartbeat timer firings
-        await Task.Delay(700);
+        await mockHttp.WaitForHeartbeatsAsync();
 
         Assert.True(mockHttp.HeartbeatCount >= 2,
             $"Expected >= 2 heartbeat calls from timer, got {mockHttp.HeartbeatCount}");
@@ -163,8 +170,7 @@ public class HeartbeatTimerTests
         using var client = new LicenseSeatClient(options, mockHttp);
         await client.ActivateAsync("TEST-KEY");
 
-        // Wait for some heartbeats
-        await Task.Delay(500);
+        await mockHttp.WaitForHeartbeatsAsync();
         Assert.True(mockHttp.HeartbeatCount >= 1, "Should have at least 1 heartbeat before deactivation");
 
         // Deactivate -- timer should stop
@@ -199,7 +205,7 @@ public class HeartbeatTimerTests
         using var client = new LicenseSeatClient(options, mockHttp);
         await client.ActivateAsync("TEST-KEY");
 
-        await Task.Delay(500);
+        await mockHttp.WaitForHeartbeatsAsync();
         Assert.True(mockHttp.HeartbeatCount >= 1);
 
         client.Reset();
@@ -230,11 +236,16 @@ public class HeartbeatTimerTests
         var options = CreateOptions(TimeSpan.FromMilliseconds(200));
 
         var client = new LicenseSeatClient(options, mockHttp);
-        await client.ActivateAsync("TEST-KEY");
-
-        await Task.Delay(500);
-
-        client.Dispose();
+        try
+        {
+            await client.ActivateAsync("TEST-KEY");
+            await mockHttp.WaitForHeartbeatsAsync();
+            Assert.True(mockHttp.HeartbeatCount >= 1);
+        }
+        finally
+        {
+            client.Dispose();
+        }
 
         // Allow any in-flight heartbeat to complete, then snapshot
         await Task.Delay(100);
@@ -264,7 +275,7 @@ public class HeartbeatTimerTests
         using var client = new LicenseSeatClient(options, mockHttp);
         await client.ActivateAsync("TEST-KEY");
 
-        await Task.Delay(500);
+        await mockHttp.WaitForHeartbeatsAsync();
         Assert.True(mockHttp.HeartbeatCount >= 1);
 
         client.PurgeCachedLicense();
@@ -285,7 +296,7 @@ public class HeartbeatTimerTests
     public async Task HeartbeatTimer_FiresIndependentlyFromAutoValidation()
     {
         var validationCount = 0;
-        var mockHttp = new MockHttpClient();
+        var mockHttp = new MockHttpClient(expectedHeartbeats: 2);
         mockHttp.SetupPost((url, body) =>
         {
             if (url.Contains("/activate")) return new HttpResponse(200, ActivationJson);
@@ -298,15 +309,14 @@ public class HeartbeatTimerTests
             return new HttpResponse(200, "{}");
         });
 
-        // Auto-validation at 5 second intervals (won't fire during test),
-        // heartbeat at 200ms intervals (will fire multiple times)
+        // Schedule auto-validation beyond the heartbeat wait timeout.
         var options = new LicenseSeatClientOptions
         {
             ApiKey = "test-api-key",
             ProductSlug = "test-product",
             ApiBaseUrl = "https://api.test.com",
             AutoInitialize = false,
-            AutoValidateInterval = TimeSpan.FromSeconds(5),
+            AutoValidateInterval = TimeSpan.FromMinutes(1),
             HeartbeatInterval = TimeSpan.FromMilliseconds(200),
             DeviceId = "device-123",
         };
@@ -314,14 +324,13 @@ public class HeartbeatTimerTests
         using var client = new LicenseSeatClient(options, mockHttp);
         await client.ActivateAsync("TEST-KEY");
 
-        await Task.Delay(700);
+        await mockHttp.WaitForHeartbeatsAsync();
 
         // Heartbeat should have fired multiple times
         Assert.True(mockHttp.HeartbeatCount >= 2,
             $"Expected >= 2 heartbeats, got {mockHttp.HeartbeatCount}");
 
-        // Auto-validation should NOT have fired yet (5s interval)
-        Assert.Equal(0, validationCount);
+        Assert.Equal(0, Volatile.Read(ref validationCount));
     }
 
     // ================================================================
