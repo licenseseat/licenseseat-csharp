@@ -3,7 +3,9 @@
 This console app targets .NET 9 and .NET Framework 4.8. Build it from the
 repository root with `dotnet build samples/Desktop -c Release`. Use a test
 product and a publishable key scoped to that product. Running a configured
-sample contacts LicenseSeat and can consume a seat.
+sample contacts LicenseSeat and can consume a seat. Grant `licenses:activate`,
+`licenses:validate` and `licenses:heartbeat` for the default timer. Add
+`licenses:offline_token` for offline setup and `licenses:deactivate` for release.
 
 1. Supply `LICENSESEAT_PUBLISHABLE_KEY` and `LICENSESEAT_PRODUCT` in the
    local environment. For version-gated plans set `LICENSESEAT_SOFTWARE_VERSION`

@@ -52,6 +52,7 @@
 
   <ItemGroup>
     <None Update="Fixtures\ruby_signed_offline_token.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\README.md" Link="Fixtures\PackageReadme.md" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

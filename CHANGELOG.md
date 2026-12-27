@@ -4,6 +4,13 @@ All notable changes to the LicenseSeat C# SDK will be documented in this file.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-27
+
+### Fixed
+
+- Correct the NuGet README's install pins, client permissions, event and error examples, startup validation and heartbeat guidance. The .NET package and Unity package ship separately. Unity users should install `v0.6.0`.
+- Keep the existing licensing behavior and dependencies. The preceding 0.7.0 source changes are included in this NuGet patch.
+
 ## [0.7.0] - 2026-12-27
 
 ### Security

@@ -20,7 +20,7 @@ In the Inspector, configure:
 
 | Setting | Description |
 |---------|-------------|
-| **API Key** | A restricted client SDK key scoped to `licenses:validate` |
+| **API Key** | A publishable key with `licenses:activate`, `licenses:validate` and `licenses:heartbeat` for the default timer |
 | **Product Slug** | Your product slug |
 | **Base URL** | Leave default unless self-hosting |
 | **Enable Debug Logging** | Show SDK logs in console |
@@ -31,96 +31,44 @@ In the Inspector, configure:
 2. Add Component: **LicenseSeat > LicenseSeat Manager**
 3. Drag your Settings asset to the "Settings" field
 
-## Step 4: Basic License Activation
+## Step 4: Activate, validate and check access
 
-Create a script to handle license activation:
+Use the Unity 0.6.0 manager. After the user submits a key, call
+`ActivateLicense`. Keep the feature disabled until validation succeeds.
+Use `manager.GetCurrentLicense()` to look up an existing activation in
+this session. Revalidate it with `manager.ValidateCoroutine(license.Key, ...)`
+before using it again.
 
 ```csharp
-using LicenseSeat;
-using LicenseSeat.Unity;
 using UnityEngine;
+using LicenseSeat;
 
-public class MyLicenseController : MonoBehaviour
+public class LicenseController : MonoBehaviour
 {
-    private LicenseSeatManager _manager;
-
-    void Start()
-    {
-        _manager = FindObjectOfType<LicenseSeatManager>();
-
-        // Subscribe to events
-        _manager.Client.Events.On(LicenseSeatEvents.ActivationSuccess, OnActivated);
-        _manager.Client.Events.On(LicenseSeatEvents.ValidationFailed, OnFailed);
-    }
-
     public void ActivateLicense(string licenseKey)
     {
-        StartCoroutine(_manager.ActivateCoroutine(licenseKey, (license, error) =>
-        {
-            if (error != null)
-            {
-                Debug.LogError("License activation failed.");
-                return;
-            }
+        var manager = LicenseSeatManager.Instance;
+        if (manager == null || !manager.IsInitialized) return;
 
-            // License keys are secrets; never include one in logs.
-            Debug.Log("License activated.");
+        StartCoroutine(manager.ActivateCoroutine(licenseKey, (license, error) =>
+        {
+            if (error != null || license == null) return;
+
+            StartCoroutine(manager.ValidateCoroutine(license.Key, (result, failure) =>
+            {
+                if (failure == null && result?.Valid == true && manager.HasEntitlement("premium"))
+                {
+                    // Enable the feature for this session.
+                }
+            }));
         }));
     }
-
-    private void OnActivated(object data) => Debug.Log("License activated!");
-    private void OnFailed(object data) => Debug.LogWarning("Validation failed!");
 }
 ```
 
-## Step 5: Validate Licenses
-
-```csharp
-public void ValidateLicense()
-{
-    var license = _manager.Client.CurrentLicense;
-    if (license == null)
-    {
-        Debug.Log("No license to validate");
-        return;
-    }
-
-    StartCoroutine(_manager.ValidateCoroutine(license.LicenseKey, (result, error) =>
-    {
-        if (error != null)
-        {
-            Debug.LogError("License validation could not be completed.");
-            return;
-        }
-
-        if (result.Valid)
-        {
-            Debug.Log("License is valid!");
-        }
-        else
-        {
-            Debug.LogWarning("License is invalid");
-        }
-    }));
-}
-```
-
-## Step 6: Check Entitlements
-
-```csharp
-// Simple check
-if (_manager.Client.HasEntitlement("premium-features"))
-{
-    EnablePremiumFeatures();
-}
-
-// Detailed check
-var status = _manager.Client.CheckEntitlement("max-saves");
-if (status.Active)
-{
-    Debug.Log($"Save limit: {status.Limit}");
-}
-```
+Use your own entitlement key in place of `premium`. For seat release, add
+`licenses:deactivate` and review the [Unity 0.6.0 behavior](../README.md#releasing-a-seat).
+For signed offline fallback, add `licenses:offline_token`.
 
 ## Async/await
 
@@ -137,9 +85,9 @@ PlayerPrefs or emit them through logs, analytics, or exception reporting.
 ## Testing in Editor
 
 1. Open **Window > LicenseSeat > Settings**
-2. Enter a test license key
-3. Click **Test Activation**
-4. Check the console for results
+2. Use a dedicated test product and license. These requests contact the API.
+3. Click **Test Activate** to allocate a seat, then **Test Validate**.
+4. Check the reported results and confirm the test activation on the server.
 
 ## Next Steps
 

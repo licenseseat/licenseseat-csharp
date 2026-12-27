@@ -5,7 +5,11 @@ All notable changes to the LicenseSeat Unity SDK will be documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.7.0] - 2026-12-27
+## [0.7.1] - Source only
+
+- Synchronize the shared SDK version for the .NET patch. Update installation, permissions and validation examples. The published Unity package remains `v0.6.0` pending separate Editor, player and IL2CPP checks.
+
+## [0.7.0] - Source only
 
 ### Security
 
