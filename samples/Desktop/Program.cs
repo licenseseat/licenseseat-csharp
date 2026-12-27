@@ -55,10 +55,9 @@ internal static class Program
             }
 
             using var client = new LicenseSeatClient(options);
-            var license = client.GetCurrentLicense();
             if (release)
             {
-                if (license == null)
+                if (client.GetCurrentLicense() == null)
                 {
                     Console.WriteLine("There is no stored activation to release.");
                     return 0;
@@ -74,19 +73,13 @@ internal static class Program
                 return 0;
             }
 
-            if (license == null)
+            var result = await DesktopStartup.ValidateAsync(client, ReadLicenseKey).ConfigureAwait(false);
+            if (result == null)
             {
-                var entered = ReadLicenseKey();
-                if (string.IsNullOrEmpty(entered))
-                {
-                    Console.Error.WriteLine("No license entered.");
-                    return 2;
-                }
-                license = await client.ActivateAsync(entered).ConfigureAwait(false);
+                Console.Error.WriteLine("No license entered.");
+                return 2;
             }
 
-            // A hydrated activation is pending. Only validation can grant access.
-            var result = await client.ValidateAsync(license.Key).ConfigureAwait(false);
             if (!result.Valid || !client.GetStatus().IsValid)
             {
                 Console.WriteLine(result.Code == "version_not_entitled"

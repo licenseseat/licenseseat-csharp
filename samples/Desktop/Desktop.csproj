@@ -4,6 +4,11 @@
     <OutputType>Exe</OutputType>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
+  <!-- Keep SDK 9 builds reproducible without asking it to target .NET 10. -->
+  <PropertyGroup Condition="$([MSBuild]::VersionGreaterThanOrEquals('$(NETCoreSdkVersion)', '10.0.100'))">
+    <TargetFrameworks>net10.0;net48</TargetFrameworks>
+    <NuGetLockFilePath>$(MSBuildProjectDirectory)/packages.net10.lock.json</NuGetLockFilePath>
+  </PropertyGroup>
   <PropertyGroup Condition="'$(TargetFramework)' == 'net48'">
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
   </PropertyGroup>

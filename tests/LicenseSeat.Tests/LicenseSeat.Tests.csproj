@@ -43,6 +43,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../../samples/Desktop/DesktopStartup.cs" Link="Samples/DesktopStartup.cs" />
     <Using Include="Xunit" />
   </ItemGroup>
 
