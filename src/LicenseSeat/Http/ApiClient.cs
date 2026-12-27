@@ -103,6 +103,21 @@ namespace LicenseSeat
             var url = BuildUrl(path);
             var jsonBody = SerializeRequest(request);
 
+            // This declared version is part of the license decision. It must
+            // survive telemetry opt-out and optional telemetry collection errors.
+            if (_options.SoftwareVersion != null &&
+                (path.EndsWith("/licenses/activate", StringComparison.Ordinal) ||
+                 path.EndsWith("/licenses/validate", StringComparison.Ordinal) ||
+                 path.EndsWith("/licenses/heartbeat", StringComparison.Ordinal) ||
+                 path.EndsWith("/licenses/offline-token", StringComparison.Ordinal) ||
+                 path.EndsWith("/licenses/machine-file", StringComparison.Ordinal)))
+            {
+                var body = JsonNode.Parse(jsonBody) as JsonObject
+                    ?? throw new InvalidOperationException("Expected a license request object.");
+                body["software_version"] = _options.SoftwareVersion;
+                jsonBody = body.ToJsonString(JsonOptions);
+            }
+
             if (_options.TelemetryEnabled)
             {
                 jsonBody = InjectTelemetry(jsonBody);
@@ -168,7 +183,7 @@ namespace LicenseSeat
                     }
 
                     // Parse error response
-                    lastError = ParseErrorResponse(response);
+                    lastError = ParseErrorResponse<TResponse>(response);
 
                     // Check if we should retry
                     if (attempt < maxRetries && ShouldRetry(lastError))
@@ -229,6 +244,15 @@ namespace LicenseSeat
             {
                 using var document = SecurityValidation.ParseStrictJson(body, _options.MaxResponseBodyBytes);
                 var result = JsonSerializer.Deserialize<TResponse>(document.RootElement.GetRawText(), JsonOptions);
+                // The receipt model ignores extra fields. A simultaneous error
+                // means the server did not unambiguously confirm the release.
+                if (result is DeactivationResponse &&
+                    (document.RootElement.TryGetProperty("error", out _) ||
+                     document.RootElement.TryGetProperty("errors", out _)))
+                {
+                    throw new ApiException("Deactivation receipt contains an error.", 200, "invalid_response");
+                }
+
                 return result ?? throw new ApiException("Empty response body", 200);
             }
             catch (ApiException)
@@ -241,7 +265,7 @@ namespace LicenseSeat
             }
         }
 
-        private ApiException ParseErrorResponse(HttpResponse response)
+        private ApiException ParseErrorResponse<TResponse>(HttpResponse response)
         {
             if (string.IsNullOrEmpty(response.Body))
             {
@@ -256,6 +280,16 @@ namespace LicenseSeat
                 // New API format: { "error": { "code": "...", "message": "...", "details": {...} } }
                 if (error?.Error != null)
                 {
+                    // A nested error can confirm a release. Never discard a competing
+                    // error format and let that one code clear the local seat.
+                    if (typeof(TResponse) == typeof(DeactivationResponse) &&
+                        (document.RootElement.TryGetProperty("errors", out _) ||
+                         document.RootElement.TryGetProperty("code", out _) ||
+                         document.RootElement.TryGetProperty("message", out _)))
+                    {
+                        return new ApiException("API returned an ambiguous deactivation error.", response.StatusCode);
+                    }
+
                     var message = SecurityValidation.IsSafeText(error.Error.Message, 1, 4096)
                         ? error.Error.Message!
                         : $"Request failed with status {response.StatusCode}";

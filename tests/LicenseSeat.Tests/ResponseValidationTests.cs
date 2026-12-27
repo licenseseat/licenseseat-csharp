@@ -105,6 +105,70 @@ public class ResponseValidationTests
     }
 
     [Theory]
+    [InlineData("not_started", "not_started")]
+    [InlineData("revoked", "revoked")]
+    [InlineData("suspended", "suspended")]
+    [InlineData("canceled", "not_active")]
+    public async Task Validation_SurfacesAnUnusedKeyWithoutInventingAStartDate(string status, string code)
+    {
+        var root = UnusedKey(status, code);
+        var adapter = new StaticAdapter(new HttpResponse(200, root.ToJsonString()));
+        using var client = new LicenseSeatClient(CreateOptions(), adapter);
+
+        var result = await client.ValidateAsync("TEST-KEY");
+
+        Assert.False(result.Valid);
+        Assert.Equal(code, result.Code);
+        Assert.Null(result.License?.StartsAt);
+        Assert.Null(result.License?.ExpiresAt);
+        Assert.False(client.GetStatus().IsValid);
+        Assert.Null(client.GetCurrentLicense());
+    }
+
+    [Theory]
+    [InlineData("approved")]
+    [InlineData("started")]
+    [InlineData("expires")]
+    [InlineData("seat")]
+    [InlineData("grant")]
+    [InlineData("activation")]
+    [InlineData("other-status")]
+    public async Task Validation_RejectsContradictoryOrMalformedUnusedKeys(string mutation)
+    {
+        var root = UnusedKey("not_started", "not_started");
+        var license = root["license"]!;
+        switch (mutation)
+        {
+            case "approved": root["valid"] = true; break;
+            case "started": license["starts_at"] = ValidPast(); break;
+            case "expires": license["expires_at"] = ValidPast(); break;
+            case "seat": license["active_seats"] = 1; break;
+            case "grant": license["active_entitlements"] = EntitlementArray(1); break;
+            case "activation": root["activation"] = Activation("device-123", "TEST-KEY", ValidPast()); break;
+            case "other-status": license["status"] = "active"; break;
+            default: throw new InvalidOperationException($"Unknown mutation {mutation}");
+        }
+
+        var adapter = new StaticAdapter(new HttpResponse(200, root.ToJsonString()));
+        using var client = new LicenseSeatClient(CreateOptions(), adapter);
+
+        var exception = await Assert.ThrowsAsync<ApiException>(() => client.ValidateAsync("TEST-KEY"));
+        Assert.Equal("invalid_response", exception.Code);
+        Assert.Null(client.GetCurrentLicense());
+    }
+
+    private static JsonObject UnusedKey(string status, string code)
+    {
+        var root = JsonNode.Parse(TestResponses.InvalidValidation("TEST-KEY"))!.AsObject();
+        root["code"] = code;
+        root["message"] = "No active term.";
+        root["license"]!["status"] = status;
+        root["license"]!["starts_at"] = null;
+        root["license"]!["expires_at"] = null;
+        return root;
+    }
+
+    [Theory]
     [InlineData("active")]
     [InlineData("revoked")]
     [InlineData("canceled")]
@@ -150,22 +214,44 @@ public class ResponseValidationTests
     }
 
     [Theory]
-    [InlineData(404, null)]
-    [InlineData(410, null)]
+    [InlineData(404, "activation_not_found", "This seat has already been released.")]
+    [InlineData(404, "not_found", "Activation not found.")]
+    [InlineData(410, "activation_not_found")]
+    [InlineData(410, "already_deactivated")]
     [InlineData(422, "revoked")]
     [InlineData(422, "already_deactivated")]
     [InlineData(422, "not_active")]
-    [InlineData(422, "not_found")]
     [InlineData(422, "suspended")]
     [InlineData(422, "expired")]
-    public async Task Deactivation_ClearsOnlyForExplicitIdempotentServerOutcomes(int status, string? code)
+    public async Task Deactivation_ClearsOnlyForExplicitIdempotentServerOutcomes(int status, string? code, string message = "request rejected")
     {
-        var adapter = new LifecycleAdapter(status, code);
+        var adapter = new LifecycleAdapter(status, code, message);
         using var client = new LicenseSeatClient(CreateOptions(), adapter);
         await client.ActivateAsync("TEST-KEY");
 
         await client.DeactivateAsync();
         Assert.Null(client.GetCurrentLicense());
+    }
+
+    [Theory]
+    [InlineData(404, null, "Activation not found.")]
+    [InlineData(404, "not_found", "Activation not found")]
+    [InlineData(404, "not_found", "Product not found.")]
+    [InlineData(404, "tenant_not_found", "Activation not found.")]
+    [InlineData(404, "license_not_found", "Activation not found.")]
+    [InlineData(404, "already_deactivated", "Activation not found.")]
+    [InlineData(404, "ACTIVATION_NOT_FOUND", "Activation not found.")]
+    [InlineData(404, "activation_not_found ", "Activation not found.")]
+    [InlineData(410, null, "Gone")]
+    [InlineData(422, "activation_not_found", "Activation not found.")]
+    [InlineData(422, "not_found", "Activation not found.")]
+    public async Task Deactivation_RetainsTheLocalSessionForUnrelatedErrors(int status, string? code, string message)
+    {
+        var adapter = new LifecycleAdapter(status, code, message);
+        using var client = new LicenseSeatClient(CreateOptions(), adapter);
+        await client.ActivateAsync("TEST-KEY");
+        await Assert.ThrowsAsync<ApiException>(() => client.DeactivateAsync());
+        Assert.NotNull(client.GetCurrentLicense());
     }
 
     [Fact]

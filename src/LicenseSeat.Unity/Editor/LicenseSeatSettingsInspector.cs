@@ -222,7 +222,7 @@ namespace LicenseSeat.Editor
 
                 if (GUILayout.Button("Documentation"))
                 {
-                    Application.OpenURL("https://licenseseat.com/docs/sdk/unity");
+                    Application.OpenURL("https://licenseseat.com/docs/sdks-csharp/#unity");
                 }
             }
         }

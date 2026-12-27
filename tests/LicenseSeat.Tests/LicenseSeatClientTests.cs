@@ -131,6 +131,64 @@ public class LicenseSeatClientTests
         Assert.Equal("pro", license.PlanKey);
     }
 
+    private static string WithFeatures(string body, DateTimeOffset? expires = null)
+    {
+        var expiry = expires?.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture);
+        var withExpiry = expiry == null ? "" : $"\"expires_at\":\"{expiry}\",";
+        return body.Replace("\"active_entitlements\":[]",
+            withExpiry + "\"active_entitlements\":[{\"key\":\"ocr\"},{\"key\":\"old\",\"expires_at\":\"2024-01-01T00:00:00Z\"}]",
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ActivateAsync_SharesTheGrantWithoutWaitingForScheduledValidation()
+    {
+        var http = new MockHttpClient();
+        http.SetupPost((_, _) => new HttpResponse(200, WithFeatures(TestResponses.Activation())));
+        using var client = new LicenseSeatClient(CreateOptions(), http);
+        var result = await client.ActivateAsync("TEST-KEY");
+        result.ActiveEntitlements!.Clear();
+        Assert.True(client.HasEntitlement("ocr"));
+        Assert.False(client.HasEntitlement("old"));
+        Assert.Equal("ocr", Assert.Single(client.GetStatus().Details!.Entitlements).Key);
+    }
+
+    [Fact]
+    public async Task RunningTrial_ExpiresBetweenValidationsAndCanBeRenewed()
+    {
+        var http = new MockHttpClient();
+        var end = DateTimeOffset.UtcNow.AddSeconds(2);
+        var response = WithFeatures(TestResponses.ValidValidation(), end);
+        http.SetupPost((url, _) => new HttpResponse(200, url.Contains("/activate", StringComparison.Ordinal)
+            ? WithFeatures(TestResponses.Activation()) : response));
+        using var client = new LicenseSeatClient(CreateOptions(), http);
+        await client.ActivateAsync("TEST-KEY");
+        Assert.True((await client.ValidateAsync("TEST-KEY")).Valid);
+        Assert.True(client.HasEntitlement("ocr"));
+        while (DateTimeOffset.UtcNow < end) await Task.Delay(50);
+        Assert.False(client.GetStatus().IsValid);
+        Assert.False(client.HasEntitlement("ocr"));
+        Assert.False(client.GetCurrentLicense()!.Validation!.Valid);
+        response = WithFeatures(TestResponses.ValidValidation());
+        Assert.True((await client.ValidateAsync("TEST-KEY")).Valid);
+        Assert.True(client.GetStatus().IsValid);
+        Assert.True(client.HasEntitlement("ocr"));
+    }
+
+    [Fact]
+    public async Task ValidatingAnotherDevice_DoesNotChangeThisDevicesAuthorization()
+    {
+        var http = new MockHttpClient();
+        http.SetupPost((url, _) => new HttpResponse(200, url.Contains("/activate", StringComparison.Ordinal)
+            ? TestResponses.Activation() : WithFeatures(TestResponses.ValidValidation())));
+        using var client = new LicenseSeatClient(CreateOptions(), http);
+        await client.ActivateAsync("TEST-KEY");
+        Assert.False(client.HasEntitlement("ocr"));
+        var result = await client.ValidateAsync("TEST-KEY", new ValidationOptions { DeviceId = "second-device" });
+        Assert.True(result.Valid);
+        Assert.False(client.HasEntitlement("ocr"));
+    }
+
     [Fact]
     public async Task ActivateAsync_WithEmptyLicenseKey_ThrowsArgumentException()
     {

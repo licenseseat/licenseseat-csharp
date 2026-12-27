@@ -165,7 +165,12 @@ namespace LicenseSeat
                 license.ActiveEntitlements = new List<Entitlement>();
                 foreach (var ent in data.ActiveEntitlements)
                 {
-                    var entitlement = new Entitlement { Key = ent.Key ?? string.Empty };
+                    var entitlement = new Entitlement
+                    {
+                        Key = ent.Key ?? string.Empty,
+                        MinimumVersion = ent.MinimumVersion,
+                        BelowVersion = ent.BelowVersion
+                    };
                     if (!string.IsNullOrEmpty(ent.ExpiresAt))
                     {
                         if (!SecurityValidation.TryParseRfc3339(ent.ExpiresAt, out var entExpiresAt))

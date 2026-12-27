@@ -83,6 +83,41 @@ public sealed class PersistentOfflineTests : IDisposable
         Assert.Equal(LicenseStatusType.OfflineValid, second.GetStatus().StatusType);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ColdStart_FailedOfflineTokenWrite_ReadyAppliesOnlyToCurrentClient(bool throwOnWrite)
+    {
+        var server = new FakeServer(this);
+        var store = new FailedTokenWriteStore(Store(), throwOnWrite);
+        using (var first = CreateClient(server, pinKey: true, store: store))
+        {
+            var ready = WaitFor(first, LicenseSeatEvents.OfflineLicenseReady);
+            await first.ActivateAsync(LicenseKey);
+            await ready;
+
+            Assert.True(store.TokenWriteAttempted);
+            Assert.True(first.GetCurrentLicense()!.IsActive);
+            server.GoOffline();
+            var current = await first.ValidateAsync(LicenseKey);
+            Assert.True(current.Valid, current.Code);
+            Assert.True(current.Offline);
+            Assert.Null(current.License);
+            Assert.NotEmpty(current.ActiveEntitlements!);
+            Assert.True(first.HasEntitlement("pro_feature"));
+        }
+
+        // Reopen the same directory with a normal store. Only the activation survived.
+        using var second = CreateClient(FakeServer.Unreachable(), pinKey: true);
+        Assert.Equal(LicenseStatusType.Pending, second.GetStatus().StatusType);
+        Assert.False(second.GetCurrentLicense()!.IsActive);
+        var restarted = await second.ValidateAsync(LicenseKey);
+        Assert.True(restarted.Offline);
+        Assert.False(restarted.Valid);
+        Assert.Equal("no_offline_license", restarted.Code);
+        Assert.False(second.HasEntitlement("pro_feature"));
+    }
+
     [Fact]
     public async Task ColdStart_AfterOsUpdate_DerivedFingerprintIsRestoredAndVerifiesOffline()
     {
@@ -424,6 +459,28 @@ public sealed class PersistentOfflineTests : IDisposable
     private static string ThrownDenial(string code) => $"{{\"error\":{{\"code\":\"{code}\",\"message\":\"denied\"}}}}";
 
     [Theory]
+    [InlineData("device_not_activated")]
+    [InlineData("seat_limit_exceeded")]
+    [InlineData("activation_not_found")]
+    [InlineData("license_not_found")]
+    public async Task ReleasedDevice_CannotReuseATokenAfterValidationOrRelaunch(string code)
+    {
+        Seed(SignToken());
+        var server = new FakeServer(this) { ValidationBody = Denial(code) };
+        using (var client = CreateClient(server, pinKey: true))
+        {
+            Assert.False((await client.ValidateAsync(LicenseKey)).Valid);
+            server.GoOffline();
+            Assert.False((await client.ValidateAsync(LicenseKey)).Valid);
+            Assert.Null(GetCacheToken(client));
+        }
+
+        using var relaunched = CreateClient(FakeServer.Unreachable(), pinKey: true);
+        Assert.False((await relaunched.ValidateAsync(LicenseKey)).Valid);
+        Assert.Null(GetCacheToken(relaunched));
+    }
+
+    [Theory]
     [MemberData(nameof(DenialCodes))]
     public async Task ValidFalseDenial_ThenOutage_DoesNotReviveTheOfflineGrant(string code)
     {
@@ -462,11 +519,12 @@ public sealed class PersistentOfflineTests : IDisposable
     [Theory]
     [InlineData(403, "not_entitled")]
     [InlineData(422, "product_mismatch")]
+    [InlineData(422, "product_mismatch", """{"error":{"code":"product_mismatch"},"errors":[{"code":"invalid_fingerprint"}]}""")]
     [InlineData(501, "floating_not_implemented")]
-    public async Task ThrownDenial_ThenOutageAndRelaunch_StaysDenied(int status, string code)
+    public async Task ThrownDenial_ThenOutageAndRelaunch_StaysDenied(int status, string code, string? body = null)
     {
         Seed(SignToken());
-        var server = new FakeServer(this) { ValidationStatus = status, ValidationBody = ThrownDenial(code) };
+        var server = new FakeServer(this) { ValidationStatus = status, ValidationBody = body ?? ThrownDenial(code) };
         using (var client = CreateClient(server, pinKey: true))
         {
             var error = await Assert.ThrowsAsync<ApiException>(() => client.ValidateAsync(LicenseKey));
@@ -537,6 +595,82 @@ public sealed class PersistentOfflineTests : IDisposable
 
         Assert.False(result.Valid);
         Assert.Equal("clock_tamper", result.Code);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Rejection_WhileCachedTokenIsHiddenOrUnreadable_RetiresEarlierGrants(bool hidden)
+    {
+        var issued = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 300;
+        Seed(SignToken(iat: issued));
+        var tokenPath = Path.Combine(_directory, "licenseseat_offline_token.json");
+        var saved = File.ReadAllText(tokenPath);
+        if (hidden)
+        {
+            File.Delete(tokenPath);
+        }
+        else
+        {
+            var damaged = saved.Replace($"\"iat\":{issued}", $"\"iat\":{issued - 120}", StringComparison.Ordinal);
+            Assert.NotEqual(saved, damaged);
+            File.WriteAllText(tokenPath, damaged);
+        }
+
+        using (var online = CreateClient(new FakeServer(this) { ValidationBody = TestResponses.InvalidValidation(LicenseKey, ProductSlug) }, pinKey: true))
+        {
+            Assert.False((await online.ValidateAsync(LicenseKey)).Valid);
+        }
+
+        File.WriteAllText(tokenPath, saved);
+        using var offline = CreateClient(FakeServer.Unreachable(), pinKey: true);
+        Assert.False((await offline.ValidateAsync(LicenseKey)).Valid);
+    }
+
+    [Fact]
+    public void FileStoreAliases_SerializeTheirRollbackFloorUpdates()
+    {
+        var original = new LicenseCache("licenseseat_", Store(), () => BeforeUpdate, Configured, null);
+        var alias = new FileLicenseStore(_directory + Path.DirectorySeparatorChar);
+        var another = new LicenseCache("licenseseat_", alias, () => BeforeUpdate, Configured, null);
+        Assert.Same(original.FloorLock, another.FloorLock);
+    }
+
+    [Fact]
+    public async Task RemoteRelease_ByAnotherInstance_RetiresTheGrantEvenIfItsFileIsUnavailable()
+    {
+        Seed(SignToken(iat: DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 300));
+        using var offline = CreateClient(FakeServer.Unreachable(), pinKey: true);
+        Assert.NotNull(GetCacheToken(offline));
+        File.Delete(Path.Combine(_directory, "licenseseat_offline_token.json"));
+
+        using var online = CreateClient(new FakeServer(this)
+        {
+            HeartbeatStatus = 422,
+            HeartbeatBody = ThrownDenial("device_not_activated")
+        }, pinKey: true);
+        await Assert.ThrowsAsync<ApiException>(() => online.HeartbeatAsync());
+
+        var result = await offline.ValidateAsync(LicenseKey);
+        Assert.False(result.Valid);
+        Assert.Equal("no_offline_license", result.Code);
+        Assert.NotEqual(LicenseStatusType.OfflineValid, offline.GetStatus().StatusType);
+    }
+
+    [Fact]
+    public async Task Rejection_ByAnotherInstance_StopsAnAlreadyLoadedGrant()
+    {
+        Seed(SignToken());
+        using var offline = CreateClient(FakeServer.Unreachable(), pinKey: true);
+        Assert.NotNull(GetCacheToken(offline));
+        using var online = CreateClient(new FakeServer(this) { ValidationBody = TestResponses.InvalidValidation(LicenseKey, ProductSlug) }, pinKey: true);
+        Assert.False((await online.ValidateAsync(LicenseKey)).Valid);
+
+        var result = await offline.ValidateAsync(LicenseKey);
+
+        Assert.False(result.Valid);
+        Assert.Equal("no_offline_license", result.Code);
+        Assert.NotEqual(LicenseStatusType.OfflineValid, offline.GetStatus().StatusType);
     }
 
     [Fact]
@@ -660,6 +794,347 @@ public sealed class PersistentOfflineTests : IDisposable
         var result = await client.ValidateAsync(LicenseKey);
         Assert.False(result.Valid);
         Assert.Equal("license_expired", result.Code);
+    }
+
+    private static string WithProFeature(string reply) =>
+        reply.Replace("\"active_entitlements\":[]", "\"active_entitlements\":[{\"key\":\"pro_feature\"}]", StringComparison.Ordinal);
+
+    [Fact]
+    public async Task DelayedValidation_CannotRestoreASeatReleasedByALaterHeartbeat()
+    {
+        Seed(SignToken());
+        var server = new FakeServer(this)
+        {
+            DelayResponse = "validate",
+            HeartbeatStatus = 422,
+            HeartbeatBody = ThrownDenial("device_not_activated"),
+            ValidationBody = WithProFeature(TestResponses.ValidValidation(LicenseKey, ProductSlug))
+        };
+        using var client = CreateClient(server, pinKey: true);
+        var old = client.ValidateAsync(LicenseKey);
+        await server.ResponseHeld.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Assert.ThrowsAsync<ApiException>(() => client.HeartbeatAsync());
+        server.ContinueResponse.SetResult(true);
+        Assert.False((await old).Valid);
+        Assert.False(client.HasEntitlement("pro_feature"));
+        using var restarted = CreateClient(FakeServer.Unreachable(), pinKey: true);
+        Assert.False((await restarted.ValidateAsync(LicenseKey)).Valid);
+    }
+
+    [Fact]
+    public async Task DelayedHeartbeat_CannotWithdrawANewerActivationOfTheSameKey()
+    {
+        Seed(SignToken());
+        var server = new FakeServer(this)
+        {
+            DelayResponse = "heartbeat",
+            HeartbeatStatus = 422,
+            HeartbeatBody = ThrownDenial("device_not_activated"),
+            ActivationBody = WithProFeature(TestResponses.Activation(LicenseKey, Configured, ProductSlug))
+        };
+        using var client = CreateClient(server, pinKey: true);
+        var old = client.HeartbeatAsync();
+        await server.ResponseHeld.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await client.ActivateAsync(LicenseKey);
+        Assert.True(client.HasEntitlement("pro_feature"));
+        server.ContinueResponse.SetResult(true);
+        await Assert.ThrowsAsync<ApiException>(() => old);
+        Assert.Equal(LicenseStatusType.Active, client.GetStatus().StatusType);
+        Assert.True(client.HasEntitlement("pro_feature"));
+    }
+
+    [Fact]
+    public async Task DelayedOfflineDenial_CannotWithdrawANewerActivationOfTheSameKey()
+    {
+        var server = new FakeServer(this)
+        {
+            DelayResponse = "offline-token",
+            OfflineTokenStatus = 422,
+            OfflineTokenBody = ThrownDenial("device_not_activated")
+        };
+        using var client = CreateClient(server, pinKey: true);
+        await client.ActivateAsync(LicenseKey);
+        await server.ResponseHeld.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        server.OfflineTokenBody = null;
+        var ready = WaitFor(client, LicenseSeatEvents.OfflineLicenseReady);
+        var rejected = WaitFor(client, LicenseSeatEvents.OfflineLicenseFetchError);
+        await client.ActivateAsync(LicenseKey);
+        server.ContinueResponse.SetResult(true);
+        await Task.WhenAll(ready, rejected);
+        Assert.Equal(LicenseStatusType.Active, client.GetStatus().StatusType);
+        using var restarted = CreateClient(FakeServer.Unreachable(), pinKey: true);
+        Assert.True((await restarted.ValidateAsync(LicenseKey)).Valid);
+    }
+
+    [Theory]
+    [InlineData(200, """{"object":"deactivation","activation_id":123,"deactivated_at":"2024-01-01T00:00:00Z","metadata":{"errors":0},"request_id":"test"}""")]
+    [InlineData(404, """{"error":{"code":"activation_not_found"}}""")]
+    [InlineData(404, """{"error":{"code":"activation_not_found","message":"Seat released.","details":{"reason":"removed"}},"request_id":"test"}""")]
+    [InlineData(404, """{"error":{"code":"not_found","message":"Activation not found."}}""")]
+    public async Task Deactivation_ConfirmedRelease_ClearsThePersistedSeatAndGrant(int status, string body)
+    {
+        var server = new FakeServer(this) { DeactivationResponse = new HttpResponse(status, body) };
+        using (var client = CreateClient(server, pinKey: true))
+        {
+            var ready = WaitFor(client, LicenseSeatEvents.OfflineLicenseReady);
+            await client.ActivateAsync(LicenseKey);
+            await ready;
+            Assert.NotNull(Store().Read("licenseseat_license"));
+            Assert.NotNull(Store().Read("licenseseat_offline_token"));
+
+            var released = WaitFor(client, LicenseSeatEvents.DeactivationSuccess);
+            await client.DeactivateAsync();
+            await released;
+            Assert.Null(client.GetCurrentLicense());
+            Assert.False(client.HasEntitlement("pro_feature"));
+        }
+
+        Assert.Null(Store().Read("licenseseat_license"));
+        Assert.Null(Store().Read("licenseseat_offline_token"));
+        using var restarted = CreateClient(FakeServer.Unreachable(), pinKey: true);
+        Assert.Null(restarted.GetCurrentLicense());
+        var result = await restarted.ValidateAsync(LicenseKey);
+        Assert.False(result.Valid);
+        Assert.Equal("no_offline_license", result.Code);
+        Assert.False(restarted.HasEntitlement("pro_feature"));
+    }
+
+    [Theory]
+    [InlineData(200, """{"object":"deactivation","activation_id":"123","deactivated_at":"2024-01-01T00:00:00Z","error":{"code":"license_not_found"}}""")]
+    [InlineData(200, """{"object":"deactivation","activation_id":"123","deactivated_at":"2024-01-01T00:00:00Z","errors":[{"code":"invalid_fingerprint"}]}""")]
+    [InlineData(404, """{"error":{"code":"license_not_found","message":"Activation not found."}}""")]
+    [InlineData(404, """{"error":{"code":"license_not_found","code":"activation_not_found"}}""")]
+    [InlineData(404, """{"error":{"code":"not_found","message":"Activation not found. "}}""")]
+    [InlineData(404, """{"error":{"code":"not_found"},"message":"Activation not found."}""")]
+    [InlineData(404, """{"error":{"code":"not_found","message":"Activation not found."},"message":"Product not found."}""")]
+    [InlineData(404, """{"error":{"code":"activation_not_found"},"errors":[{"code":"license_not_found"}]}""")]
+    [InlineData(404, """{"code":"product_not_found","error":{"code":"activation_not_found"}}""")]
+    [InlineData(404, """{"errors":[{"code":"activation_not_found"},{"code":"license_not_found"}]}""")]
+    [InlineData(410, """{"error":{"code":"already_deactivated"},"code":"product_gone"}""")]
+    [InlineData(422, """{"error":{"code":"revoked"},"errors":[{"code":"invalid_fingerprint"}]}""")]
+    public async Task Deactivation_UnrelatedOrAmbiguousError_PreservesThePersistedSeatAndGrant(int status, string body)
+    {
+        Seed(SignToken());
+        var server = new FakeServer(this) { DeactivationResponse = new HttpResponse(status, body) };
+        using (var client = CreateClient(server, pinKey: true))
+        {
+            var released = false;
+            var failed = false;
+            client.Events.On(LicenseSeatEvents.DeactivationSuccess, _ => released = true);
+            client.Events.On(LicenseSeatEvents.DeactivationError, _ => failed = true);
+
+            var error = await Assert.ThrowsAsync<ApiException>(() => client.DeactivateAsync());
+            Assert.Equal(status, error.StatusCode);
+            Assert.True(failed);
+            Assert.False(released);
+            Assert.NotNull(client.GetCurrentLicense());
+        }
+
+        using var restarted = CreateClient(FakeServer.Unreachable(), pinKey: true);
+        Assert.Equal(LicenseStatusType.Pending, restarted.GetStatus().StatusType);
+        var result = await restarted.ValidateAsync(LicenseKey);
+        Assert.True(result.Valid, result.Code);
+        Assert.True(result.Offline);
+        Assert.True(restarted.HasEntitlement("pro_feature"));
+    }
+
+    [Fact]
+    public async Task DelayedDeactivation_CannotClearAReplacementAfterReset()
+    {
+        Seed(SignToken());
+        var server = new FakeServer(this)
+        {
+            DelayResponse = "deactivate",
+            ActivationBody = WithProFeature(TestResponses.Activation(LicenseKey, Configured, ProductSlug))
+        };
+        using var client = CreateClient(server, pinKey: true);
+        var old = client.DeactivateAsync();
+        await server.ResponseHeld.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        client.Reset();
+        await client.ActivateAsync(LicenseKey);
+        Assert.True(client.HasEntitlement("pro_feature"));
+        server.ContinueResponse.SetResult(true);
+        await old;
+        Assert.Equal(LicenseStatusType.Active, client.GetStatus().StatusType);
+        Assert.True(client.HasEntitlement("pro_feature"));
+    }
+
+    [Fact]
+    public async Task DelayedActivation_CannotRestoreTheSessionAfterReset()
+    {
+        var server = new FakeServer(this) { DelayResponse = "activate" };
+        using var client = CreateClient(server, pinKey: true);
+        var old = client.ActivateAsync(LicenseKey);
+        await server.ResponseHeld.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        client.Reset();
+        server.ContinueResponse.SetResult(true);
+        await Assert.ThrowsAsync<LicenseException>(() => old);
+        Assert.Null(client.GetCurrentLicense());
+        Assert.False(client.HasEntitlement("pro_feature"));
+    }
+
+    [Fact]
+    public async Task SeatEvent_ResetDuringActivationStartSkipsTheRemoteOperation()
+    {
+        var server = new FakeServer(this);
+        using var client = CreateClient(server, pinKey: true);
+        client.Events.On(LicenseSeatEvents.ActivationStart, _ => client.Reset());
+
+        var error = await Assert.ThrowsAsync<LicenseException>(() => client.ActivateAsync(LicenseKey));
+
+        Assert.Equal("superseded", error.ErrorCode);
+        Assert.Empty(server.Posts);
+        Assert.Null(client.GetCurrentLicense());
+    }
+
+    [Fact]
+    public async Task SeatEvent_ResetDuringDeactivationStartSkipsTheRemoteOperation()
+    {
+        Seed(SignToken());
+        var server = new FakeServer(this);
+        using var client = CreateClient(server, pinKey: true);
+        client.Events.On(LicenseSeatEvents.DeactivationStart, _ => client.Reset());
+
+        var error = await Assert.ThrowsAsync<LicenseException>(() => client.DeactivateAsync());
+
+        Assert.Equal("superseded", error.ErrorCode);
+        Assert.Empty(server.Posts);
+        Assert.Null(client.GetCurrentLicense());
+    }
+
+    [Fact]
+    public async Task SeatEvent_EditingTheNotificationCannotRedirectADeactivation()
+    {
+        Seed(SignToken());
+        var server = new FakeServer(this);
+        using var client = CreateClient(server, pinKey: true);
+        var notified = false;
+        client.Events.On<License>(LicenseSeatEvents.DeactivationStart, license =>
+        {
+            notified = true;
+            license!.Key = "OTHER-KEY";
+            license.DeviceId = "other-device";
+        });
+
+        await client.DeactivateAsync();
+
+        Assert.True(notified);
+        Assert.True(server.ReleasedExpectedSeat);
+        Assert.Null(client.GetCurrentLicense());
+    }
+
+    [Fact]
+    public async Task Reconnect_ResumesAutomaticValidationAfterAnOutage()
+    {
+        Seed(SignToken());
+        var server = new FakeServer(this) { OfflineAfterValidations = 0 };
+        var options = Options(pinKey: true);
+        options.AutoValidateInterval = TimeSpan.FromHours(1);
+        options.NetworkRecheckInterval = TimeSpan.FromMilliseconds(100);
+        using var client = new LicenseSeatClient(options, server, () => BeforeUpdate);
+        var offline = WaitFor(client, LicenseSeatEvents.ValidationOfflineSuccess);
+        var validated = WaitFor(client, LicenseSeatEvents.ValidationSuccess);
+        client.Initialize();
+        await offline;
+        server.OfflineAfterValidations = int.MaxValue;
+        await validated;
+        Assert.True(client.IsOnline);
+        Assert.Equal(LicenseStatusType.Active, client.GetStatus().StatusType);
+    }
+
+    [Fact]
+    public async Task Reconnect_ReleasedSeatIsWithdrawnBeforeTheErrorCallbackAndRelaunch()
+    {
+        Seed(SignToken());
+        var server = new FakeServer(this) { OfflineAfterValidations = 0 };
+        var options = Options(pinKey: true);
+        options.AutoValidateInterval = TimeSpan.FromHours(1);
+        options.NetworkRecheckInterval = TimeSpan.FromMilliseconds(100);
+        using (var client = new LicenseSeatClient(options, server, () => BeforeUpdate))
+        {
+            var offline = WaitFor(client, LicenseSeatEvents.ValidationOfflineSuccess);
+            client.Initialize();
+            await offline;
+            Assert.True(client.HasEntitlement("pro_feature"));
+            var observed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            client.Events.On(LicenseSeatEvents.ValidationError, _ =>
+            {
+                if (client.IsOnline) observed.TrySetResult(client.HasEntitlement("pro_feature"));
+            });
+            server.ValidationBody = ThrownDenial("device_not_activated");
+            server.ValidationStatus = 422;
+            server.OfflineAfterValidations = int.MaxValue;
+            Assert.False(await observed.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+
+        using var restarted = CreateClient(FakeServer.Unreachable(), pinKey: true);
+        Assert.False((await restarted.ValidateAsync(LicenseKey)).Valid);
+    }
+
+    [Fact]
+    public async Task Reconnect_KeepsAutomaticChecksDisabled()
+    {
+        Seed(SignToken());
+        var server = new FakeServer(this) { OfflineAfterValidations = 0 };
+        var options = Options(pinKey: true);
+        options.NetworkRecheckInterval = TimeSpan.FromMilliseconds(50);
+        using var client = new LicenseSeatClient(options, server, () => BeforeUpdate);
+        var offline = WaitFor(client, LicenseSeatEvents.ValidationOfflineSuccess);
+        client.Initialize();
+        await offline;
+        server.OfflineAfterValidations = int.MaxValue;
+        await Task.Delay(TimeSpan.FromMilliseconds(300));
+        Assert.Single(server.Posts);
+        Assert.False(client.IsOnline);
+    }
+
+    [Fact]
+    public async Task Reconnect_HeartbeatCanRecoverWhenAutomaticValidationIsDisabled()
+    {
+        Seed(SignToken());
+        var server = new FakeServer(this) { OfflineAfterValidations = 0 };
+        var options = Options(pinKey: true);
+        options.HeartbeatInterval = TimeSpan.FromHours(1);
+        options.NetworkRecheckInterval = TimeSpan.FromMilliseconds(100);
+        using var client = new LicenseSeatClient(options, server, () => BeforeUpdate);
+        var offline = WaitFor(client, LicenseSeatEvents.ValidationOfflineSuccess);
+        var heartbeat = WaitFor(client, LicenseSeatEvents.HeartbeatSuccess);
+        client.Initialize();
+        await offline;
+        await heartbeat;
+        Assert.True(client.IsOnline);
+        Assert.Single(server.Posts, url => url.EndsWith("/licenses/validate", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Reconnect_ResetFromLicenseLoadedPreventsBackgroundWork()
+    {
+        Seed(SignToken());
+        var server = new FakeServer(this);
+        var options = Options(pinKey: true);
+        options.AutoValidateInterval = TimeSpan.FromHours(1);
+        using var client = new LicenseSeatClient(options, server, () => BeforeUpdate);
+        var scheduled = false;
+        client.Events.On(LicenseSeatEvents.LicenseLoaded, _ => client.Reset());
+        client.Events.On(LicenseSeatEvents.AutoValidationCycle, _ => scheduled = true);
+        client.Initialize();
+        Assert.Null(client.GetCurrentLicense());
+        Assert.False(scheduled);
+        Assert.Empty(server.Posts);
+    }
+
+    [Fact]
+    public async Task Reconnect_ResetFromTimerSetupPreventsStaleActivationSuccess()
+    {
+        var options = Options(pinKey: true);
+        options.AutoValidateInterval = TimeSpan.FromHours(1);
+        using var client = new LicenseSeatClient(options, new FakeServer(this), () => BeforeUpdate);
+        var succeeded = false;
+        client.Events.On(LicenseSeatEvents.AutoValidationCycle, _ => client.Reset());
+        client.Events.On(LicenseSeatEvents.ActivationSuccess, _ => succeeded = true);
+        await Assert.ThrowsAsync<LicenseException>(() => client.ActivateAsync(LicenseKey));
+        Assert.False(succeeded);
+        Assert.Null(client.GetCurrentLicense());
     }
 
     [Fact]
@@ -963,6 +1438,54 @@ public sealed class PersistentOfflineTests : IDisposable
         Assert.Equal("not_entitled", result.Code);
     }
 
+    [Theory]
+    [InlineData(true, 1)]
+    [InlineData(false, 1)]
+    [InlineData(true, 20)]
+    [InlineData(false, 20)]
+    public async Task Denial_DifferentKeysDuringHydrationFault_CannotReviveTheStoredGrant(bool cachedFirst, int failures)
+    {
+        Seed(SignToken());
+        var server = new FakeServer(this);
+        using (var client = CreateClient(server, pinKey: true, store: new FlakyReadStore(Store(), "licenseseat_license", failures)))
+        {
+            Assert.Null(client.GetCurrentLicense());
+            foreach (var key in cachedFirst ? new[] { LicenseKey, "OTHER-KEY" } : new[] { "OTHER-KEY", LicenseKey })
+            {
+                server.ValidationBody = Denial("not_entitled").Replace(LicenseKey, key, StringComparison.Ordinal);
+                Assert.False((await client.ValidateAsync(key)).Valid);
+            }
+        }
+
+        using var relaunched = CreateClient(FakeServer.Unreachable(), pinKey: true);
+        var result = await relaunched.ValidateAsync(LicenseKey);
+        Assert.False(result.Valid);
+        if (failures == 1)
+        {
+            Assert.Equal("not_entitled", result.Code);
+        }
+    }
+
+    [Fact]
+    public async Task Denial_FailedPersistThenReconnect_DoesNotRecreateRetiredToken()
+    {
+        Seed(SignToken());
+        var server = new FakeServer(this) { ValidationStatus = 403, ValidationBody = ThrownDenial("not_entitled") };
+        using (var client = CreateClient(server, pinKey: true, store: new DenialWriteFails(Store())))
+        {
+            await Assert.ThrowsAsync<ApiException>(() => client.ValidateAsync(LicenseKey));
+            server.GoOffline();
+            Assert.False((await client.ValidateAsync(LicenseKey)).Valid);
+            server.GoOnline(ThrownDenial("not_entitled"));
+            await Assert.ThrowsAsync<ApiException>(() => client.ValidateAsync(LicenseKey));
+            Assert.DoesNotContain(server.Posts, url => url.EndsWith("/licenses/offline-token", StringComparison.Ordinal));
+            Assert.NotNull(GetCacheToken(client));
+        }
+
+        using var relaunched = CreateClient(FakeServer.Unreachable(), pinKey: true);
+        Assert.False((await relaunched.ValidateAsync(LicenseKey)).Valid);
+    }
+
     [Fact]
     public async Task Denial_ArrivingDuringAnOfflineVerification_IsNotOverwritten()
     {
@@ -1064,11 +1587,15 @@ public sealed class PersistentOfflineTests : IDisposable
 
     // Sol review of 5f7c1c7, items 1 and 4.
 
-    [Fact]
-    public async Task Denial_ThrownByHeartbeat_BlocksOfflineUse()
+    [Theory]
+    [InlineData("not_entitled")]
+    [InlineData("device_not_activated")]
+    [InlineData("license_revoked")]
+    [InlineData("license_expired")]
+    public async Task Denial_ThrownByHeartbeat_BlocksOfflineUse(string code)
     {
         Seed(SignToken());
-        var server = new FakeServer(this) { HeartbeatStatus = 422, HeartbeatBody = ThrownDenial("not_entitled") };
+        var server = new FakeServer(this) { HeartbeatStatus = 422, HeartbeatBody = ThrownDenial(code) };
         using var client = CreateClient(server, pinKey: true);
 
         await Assert.ThrowsAsync<ApiException>(() => client.HeartbeatAsync());
@@ -1076,7 +1603,7 @@ public sealed class PersistentOfflineTests : IDisposable
         var result = await client.ValidateAsync(LicenseKey);
 
         Assert.False(result.Valid);
-        Assert.Equal("not_entitled", result.Code);
+        Assert.Equal(code, result.Code);
     }
 
     [Fact]
@@ -1111,6 +1638,30 @@ public sealed class PersistentOfflineTests : IDisposable
 
         Assert.False(result.Valid);
         Assert.Equal("product_mismatch", result.Code);
+    }
+
+    private sealed class FailedTokenWriteStore(ILicenseStore inner, bool throwOnWrite) : ILicenseStore
+    {
+        public bool TokenWriteAttempted { get; private set; }
+
+        public string? Read(string entryName) => inner.Read(entryName);
+
+        public void Write(string entryName, string contents)
+        {
+            if (entryName != "licenseseat_offline_token")
+            {
+                inner.Write(entryName, contents);
+                return;
+            }
+
+            TokenWriteAttempted = true;
+            if (throwOnWrite)
+            {
+                throw new IOException("offline token write failed");
+            }
+        }
+
+        public void Delete(string entryName) => inner.Delete(entryName);
     }
 
     private sealed class DenialWriteFails(ILicenseStore inner) : ILicenseStore
@@ -1317,6 +1868,8 @@ public sealed class PersistentOfflineTests : IDisposable
 
         internal int ActivationStatus { get; set; } = 200;
 
+        internal HttpResponse? DeactivationResponse { get; set; }
+
         internal int HeartbeatStatus { get; set; } = 200;
 
         internal string? HeartbeatBody { get; set; }
@@ -1340,6 +1893,10 @@ public sealed class PersistentOfflineTests : IDisposable
 
         internal bool HoldOfflineTokens { get; set; }
 
+        internal string? DelayResponse { get; set; }
+        internal TaskCompletionSource<bool> ResponseHeld { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource<bool> ContinueResponse { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         internal bool OfflineTokensUnavailable { get; set; }
 
         internal TaskCompletionSource<bool> OfflineTokenRequested { get; } = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1347,6 +1904,8 @@ public sealed class PersistentOfflineTests : IDisposable
         internal TaskCompletionSource<bool> ReleaseOfflineTokens { get; } = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         internal string? LastFingerprint { get; private set; }
+
+        internal bool ReleasedExpectedSeat { get; private set; }
 
         internal ConcurrentQueue<string> Posts { get; } = new ConcurrentQueue<string>();
 
@@ -1374,6 +1933,23 @@ public sealed class PersistentOfflineTests : IDisposable
 
         public async Task<HttpResponse> PostAsync(string url, string jsonBody, CancellationToken cancellationToken = default)
         {
+            var response = await ReplyAsync(url, jsonBody).ConfigureAwait(false);
+            if (DelayResponse != null && url.EndsWith("/licenses/" + DelayResponse, StringComparison.Ordinal)
+                && ResponseHeld.TrySetResult(true))
+            {
+#if NETFRAMEWORK
+                // Framework 4.8's test helper supports only the timeout overload.
+                using var registration = cancellationToken.Register(() => ContinueResponse.TrySetCanceled());
+                await ContinueResponse.Task.WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+#else
+                await ContinueResponse.Task.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
+#endif
+            }
+            return response;
+        }
+
+        private async Task<HttpResponse> ReplyAsync(string url, string jsonBody)
+        {
             Posts.Enqueue(url);
             if (_unreachable)
             {
@@ -1384,6 +1960,11 @@ public sealed class PersistentOfflineTests : IDisposable
             using (var request = JsonDocument.Parse(jsonBody))
             {
                 fingerprint = request.RootElement.TryGetProperty("fingerprint", out var value) ? value.GetString() : null;
+                if (url.EndsWith("/licenses/deactivate", StringComparison.Ordinal))
+                {
+                    ReleasedExpectedSeat = request.RootElement.GetProperty("license_key").GetString() == LicenseKey &&
+                        fingerprint == Configured;
+                }
             }
 
             if (url.EndsWith("/licenses/activate", StringComparison.Ordinal))
@@ -1410,6 +1991,11 @@ public sealed class PersistentOfflineTests : IDisposable
             if (url.EndsWith("/licenses/heartbeat", StringComparison.Ordinal))
             {
                 return new HttpResponse(HeartbeatStatus, HeartbeatBody ?? TestResponses.Heartbeat(LicenseKey, ProductSlug));
+            }
+
+            if (url.EndsWith("/licenses/deactivate", StringComparison.Ordinal))
+            {
+                return DeactivationResponse ?? new HttpResponse(200, TestResponses.Deactivation());
             }
 
             if (url.EndsWith("/licenses/offline-token", StringComparison.Ordinal))

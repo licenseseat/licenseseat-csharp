@@ -133,7 +133,7 @@ namespace LicenseSeat.Editor
                 GUILayout.FlexibleSpace();
                 if (GUILayout.Button("View Documentation", GUILayout.Width(150)))
                 {
-                    Application.OpenURL("https://licenseseat.com/docs/sdk/unity");
+                    Application.OpenURL("https://licenseseat.com/docs/sdks-csharp/#unity");
                 }
                 GUILayout.FlexibleSpace();
             }

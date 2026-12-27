@@ -225,6 +225,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Test release source and publication rules
+        run: ./scripts/test-release-source.sh
+
       - name: Setup .NET
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
@@ -246,7 +249,7 @@ jobs:
         shell: bash
         run: |
           version=$(sed -n 's:.*<Version>\([^<]*\)</Version>.*:\1:p' src/LicenseSeat/LicenseSeat.csproj | head -1)
-          ./scripts/validate-nuget-package.py "artifacts/packages/LicenseSeat.${version}.nupkg" --version "$version"
+          ./scripts/validate-nuget-package.py "artifacts/packages/LicenseSeat.${version}.nupkg" --version "$version" --commit "$GITHUB_SHA"
           size=$(wc -c < "artifacts/packages/LicenseSeat.${version}.nupkg")
           if [ "$size" -gt 2097152 ]; then
             echo "::error::NuGet package exceeds 2 MiB"

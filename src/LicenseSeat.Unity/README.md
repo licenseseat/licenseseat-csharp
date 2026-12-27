@@ -30,7 +30,7 @@ the package to `Packages/manifest.json`:
 ```json
 {
   "dependencies": {
-    "com.licenseseat.sdk": "https://github.com/licenseseat/licenseseat-csharp.git?path=src/LicenseSeat.Unity#v0.6.0"
+    "com.licenseseat.sdk": "https://github.com/licenseseat/licenseseat-csharp.git?path=src/LicenseSeat.Unity#v0.7.0"
   }
 }
 ```
@@ -82,6 +82,14 @@ if (manager.Client.HasEntitlement("premium-features"))
     EnablePremiumFeatures();
 }
 ```
+
+## Releasing a seat
+
+Call `DeactivateAsync()` when the user chooses to release a seat. If the
+activation is already gone, HTTP 404 with `activation_not_found` clears the
+local activation and offline token. For older servers, both the code
+`not_found` and the message `Activation not found.` must match exactly.
+Other 404s leave the local session intact and report an error.
 
 ## Offline fallback
 

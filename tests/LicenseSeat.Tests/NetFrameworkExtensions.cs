@@ -21,20 +21,28 @@ internal static class NetFrameworkExtensions
 
     internal static async Task WaitAsync(this Task task, TimeSpan timeout)
     {
-        if (await Task.WhenAny(task, Task.Delay(timeout)).ConfigureAwait(false) != task)
+        using var timer = new CancellationTokenSource();
+        var delay = Task.Delay(timeout, timer.Token);
+        if (await Task.WhenAny(task, delay).ConfigureAwait(false) != task)
         {
             throw new TimeoutException();
         }
+
+        timer.Cancel();
 
         await task.ConfigureAwait(false);
     }
 
     internal static async Task<T> WaitAsync<T>(this Task<T> task, TimeSpan timeout)
     {
-        if (await Task.WhenAny(task, Task.Delay(timeout)).ConfigureAwait(false) != task)
+        using var timer = new CancellationTokenSource();
+        var delay = Task.Delay(timeout, timer.Token);
+        if (await Task.WhenAny(task, delay).ConfigureAwait(false) != task)
         {
             throw new TimeoutException();
         }
+
+        timer.Cancel();
 
         return await task.ConfigureAwait(false);
     }

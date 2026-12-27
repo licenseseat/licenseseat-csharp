@@ -123,8 +123,9 @@ namespace LicenseSeat
         public TimeSpan AutoValidateInterval { get; set; } = DefaultAutoValidateInterval;
 
         /// <summary>
-        /// Gets or sets the interval for checking network connectivity when offline.
-        /// Defaults to 30 seconds.
+        /// Gets or sets the interval for retrying an installed license while offline.
+        /// Uses automatic validation, or heartbeat if only heartbeat is enabled.
+        /// No checks run if both are disabled. Defaults to 30 seconds.
         /// </summary>
         public TimeSpan NetworkRecheckInterval { get; set; } = DefaultNetworkRecheckInterval;
 
@@ -194,6 +195,11 @@ namespace LicenseSeat
         /// Defaults to 5 minutes.
         /// </summary>
         public TimeSpan HeartbeatInterval { get; set; } = TimeSpan.FromMinutes(5);
+
+        /// <summary>
+        /// Gets or sets the software version declared for license decisions, independently of telemetry.
+        /// </summary>
+        public string? SoftwareVersion { get; set; }
 
         /// <summary>
         /// Gets or sets the application version for telemetry.
@@ -299,6 +305,7 @@ namespace LicenseSeat
                 AutoInitialize = AutoInitialize,
                 TelemetryEnabled = TelemetryEnabled,
                 HeartbeatInterval = HeartbeatInterval,
+                SoftwareVersion = SoftwareVersion,
                 AppVersion = AppVersion,
                 AppBuild = AppBuild,
                 DeviceId = DeviceId,
@@ -421,6 +428,21 @@ namespace LicenseSeat
             if (MaxResponseBodyBytes < 1024 || MaxResponseBodyBytes > 16 * 1024 * 1024)
             {
                 throw new InvalidOperationException("MaxResponseBodyBytes must be between 1 KiB and 16 MiB.");
+            }
+
+            if (SoftwareVersion != null)
+            {
+                if (SoftwareVersion.Length < 1 || SoftwareVersion.Length > 64)
+                {
+                    throw new InvalidOperationException("SoftwareVersion must contain 1 to 64 visible ASCII characters.");
+                }
+                foreach (var character in SoftwareVersion)
+                {
+                    if (character < '!' || character > '~')
+                    {
+                        throw new InvalidOperationException("SoftwareVersion must contain 1 to 64 visible ASCII characters.");
+                    }
+                }
             }
 
             if (AppVersion != null && !SecurityValidation.IsSafeText(AppVersion, 1, 256))

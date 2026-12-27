@@ -27,10 +27,11 @@ https://github.com/licenseseat/licenseseat-csharp.git?path=src/LicenseSeat.Unity
 
 #### Specifying a Version
 
-To lock to a specific version, append the version tag:
+To lock to a specific version, append a published tag. The examples below use
+0.7.0. Check that the version is available from your chosen source first.
 
 ```
-https://github.com/licenseseat/licenseseat-csharp.git?path=src/LicenseSeat.Unity#v0.4.0
+https://github.com/licenseseat/licenseseat-csharp.git?path=src/LicenseSeat.Unity#v0.7.0
 ```
 
 ### Method 2: manifest.json
@@ -65,7 +66,7 @@ Or add the scoped registry to your `manifest.json`:
     }
   ],
   "dependencies": {
-    "com.licenseseat.sdk": "0.4.0"
+    "com.licenseseat.sdk": "0.7.0"
   }
 }
 ```
@@ -120,7 +121,7 @@ See the [Quick Start Guide](quickstart.md) for next steps.
 Change the version tag in the URL:
 
 ```json
-"com.licenseseat.sdk": "https://github.com/licenseseat/licenseseat-csharp.git?path=src/LicenseSeat.Unity#v0.4.0"
+"com.licenseseat.sdk": "https://github.com/licenseseat/licenseseat-csharp.git?path=src/LicenseSeat.Unity#v0.7.0"
 ```
 
 ## Uninstalling

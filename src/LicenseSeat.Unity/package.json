@@ -1,14 +1,14 @@
 {
   "name": "com.licenseseat.sdk",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "displayName": "LicenseSeat SDK",
   "description": "Managed C# licensing SDK for Unity with pinned managed dependencies, license activation, validation, entitlements, and signed offline fallback.",
   "unity": "2021.3",
   "unityRelease": "0f1",
   "license": "MIT",
-  "documentationUrl": "https://licenseseat.com/docs/sdk/unity",
+  "documentationUrl": "https://licenseseat.com/docs/sdks-csharp/#unity",
   "changelogUrl": "https://github.com/licenseseat/licenseseat-csharp/blob/main/src/LicenseSeat.Unity/CHANGELOG.md",
-  "licensesUrl": "https://github.com/licenseseat/licenseseat-csharp/blob/main/LICENSE",
+  "licensesUrl": "https://github.com/licenseseat/licenseseat-csharp/blob/main/src/LicenseSeat.Unity/LICENSE",
   "dependencies": {},
   "keywords": [
     "licensing",

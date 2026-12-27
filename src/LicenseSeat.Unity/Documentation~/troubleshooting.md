@@ -187,7 +187,7 @@ Enable detailed logging to diagnose issues:
 
 If you can't resolve your issue:
 
-1. **Check Documentation**: https://licenseseat.com/docs/sdk/unity
+1. **Check Documentation**: https://licenseseat.com/docs/sdks-csharp/#unity
 2. **Search Issues**: https://github.com/licenseseat/licenseseat-csharp/issues
 3. **Create Issue**: Include:
    - Unity version

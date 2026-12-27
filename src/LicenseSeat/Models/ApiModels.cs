@@ -358,6 +358,16 @@ namespace LicenseSeat
         [JsonPropertyName("key")]
         public string? Key { get; set; }
 
+        /// <summary>Gets or sets the inclusive software version floor for updates.</summary>
+        [JsonPropertyName("minimum_version")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? MinimumVersion { get; set; }
+
+        /// <summary>Gets or sets the exclusive software version ceiling for updates.</summary>
+        [JsonPropertyName("below_version")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? BelowVersion { get; set; }
+
         /// <summary>Gets or sets when the entitlement expires.</summary>
         [JsonPropertyName("expires_at")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

@@ -5,6 +5,22 @@ All notable changes to the LicenseSeat Unity SDK will be documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-27
+
+### Security
+
+- Update `System.Text.Json` and its bundled dependencies to 10.0.16 to address [GHSA-jhxf-6qff-p2jg](https://github.com/advisories/GHSA-jhxf-6qff-p2jg) and [GHSA-mr7c-36pq-2g89](https://github.com/advisories/GHSA-mr7c-36pq-2g89).
+
+### Added
+
+- Mirror the .NET 0.7.0 core. Set `SoftwareVersion` independently of telemetry and read the minimum and upper version bounds on online entitlements.
+
+### Fixed
+
+- Recheck license and feature expiry while running. Keep server refusals effective across outages, restarts and concurrent clients.
+- Restore enabled background validation after a network outage. Ignore late responses and cancel pending seat operations when the session is reset or replaced.
+- Keep active entitlements current. Deactivation recognizes HTTP 404 with `activation_not_found` or the exact legacy `not_found` and `Activation not found.` pair. Other 404s preserve the session.
+
 ## [0.6.0] - 2026-11-06
 
 ### Security
