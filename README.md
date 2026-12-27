@@ -93,8 +93,9 @@ a new one after activation. Dispose the client on ordinary exit. This keeps
 the seat installed.
 
 The [desktop sample](https://github.com/licenseseat/licenseseat-csharp/tree/main/samples/Desktop)
-targets .NET Framework 4.8 and .NET 9. It covers hidden input, startup,
-validation, entitlements, signed offline access and explicit deactivation.
+targets .NET 10 and .NET Framework 4.8. The .NET 9 SDK can still build
+the sample for .NET 9 and .NET Framework 4.8. It covers hidden input,
+startup, validation, entitlements, signed offline access and explicit deactivation.
 
 On Linux, `FileLicenseStore.ForApplication` follows the runtime's local data
 directory (`$XDG_DATA_HOME` or `~/.local/share`). On a first install, .NET 7+

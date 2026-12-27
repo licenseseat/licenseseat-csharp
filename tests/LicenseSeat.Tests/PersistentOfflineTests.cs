@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using LicenseSeatDesktopSample;
 using Org.BouncyCastle.Crypto.Generators;
 using Org.BouncyCastle.Crypto.Parameters;
 using Org.BouncyCastle.Crypto.Signers;
@@ -81,6 +82,36 @@ public sealed class PersistentOfflineTests : IDisposable
         Assert.True(result.Offline);
         Assert.True(second.HasEntitlement("pro_feature"));
         Assert.Equal(LicenseStatusType.OfflineValid, second.GetStatus().StatusType);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DesktopStartup_WaitsForOfflineSetupBeforeExit(bool restored)
+    {
+        if (restored)
+        {
+            var saved = new LicenseCache("licenseseat_", Store(), () => BeforeUpdate, Configured, null);
+            saved.SetLicense(new License { Key = LicenseKey, DeviceId = Configured });
+        }
+
+        var server = new FakeServer(this) { HoldOfflineTokens = true };
+        using (var online = CreateClient(server, pinKey: true))
+        {
+            var startup = DesktopStartup.ValidateAsync(online, () => LicenseKey);
+            await server.OfflineTokenRequested.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var exitedEarly = startup.IsCompleted;
+            server.ReleaseOfflineTokens.SetResult(true);
+            Assert.True((await startup)!.Valid);
+            Assert.False(exitedEarly);
+            Assert.Equal(restored ? 0 : 1, server.Posts.Count(url => url.EndsWith("/activate", StringComparison.Ordinal)));
+        }
+
+        using var offline = CreateClient(FakeServer.Unreachable(), pinKey: true);
+        var result = await DesktopStartup.ValidateAsync(offline, () => throw new InvalidOperationException());
+        Assert.True(result!.Valid);
+        Assert.True(result.Offline);
+        Assert.True(offline.HasEntitlement("pro_feature"));
     }
 
     [Theory]
