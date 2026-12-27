@@ -725,62 +725,78 @@ dotnet build tests/LicenseSeat.Unity.Compile --configuration Release
 
 > **Important:** The Unity SDK shares core files with the main SDK. After modifying any files in `src/LicenseSeat/`, you must sync them to the Unity package using the sync script.
 
-#### Before Releasing
-
-1. Ensure all CI checks pass
-2. Run the full validation suite:
-   ```bash
-   dotnet build --configuration Release
-   dotnet test --configuration Release
-   ./scripts/validate-unity-sync.sh
-   ./scripts/validate-unity-package.sh
-   dotnet build tests/LicenseSeat.Unity.Compile --configuration Release
-   ```
-3. Run real Unity Editor, player, and IL2CPP builds for every supported target. The static harness cannot replace them.
-4. Update version numbers (see Release Steps below)
-5. Update CHANGELOG.md
-
 ### Releasing
 
-This repo contains two packages:
-- **NuGet:** `LicenseSeat` for .NET/Godot
-- **Unity:** `com.licenseseat.sdk` for Unity via UPM
+The repository ships `LicenseSeat` on NuGet for .NET and Godot, and
+`com.licenseseat.sdk` for Unity. Choose the release route **before creating a
+tag**. OpenUPM can discover a dotted version even when the tag has a prefix.
 
-#### Release Steps
+#### Checks for both routes
 
-1. **Update versions:**
+1. Match the version in `src/LicenseSeat/LicenseSeat.csproj` and
+   `src/LicenseSeat.Unity/package.json`. Update `CHANGELOG.md` and add a matching
+   heading such as `## [0.7.0]` in `src/LicenseSeat.Unity/CHANGELOG.md`.
+2. Run the release checks locally.
+
    ```bash
-   # src/LicenseSeat/LicenseSeat.csproj
-   <Version>1.0.0</Version>
-
-   # src/LicenseSeat.Unity/package.json
-   "version": "1.0.0"
-
-   # src/LicenseSeat.Unity/CHANGELOG.md
-   ## [1.0.0] - YYYY-MM-DD
-   ```
-
-2. **Validate:**
-   ```bash
+   ./scripts/test-release-source.sh
+   dotnet restore LicenseSeat.sln --locked-mode
+   dotnet build LicenseSeat.sln --configuration Release --no-restore
+   dotnet test tests/LicenseSeat.Tests --configuration Release --no-build --framework net9.0
    ./scripts/validate-unity-sync.sh
    ./scripts/validate-unity-package.sh
+   dotnet build tests/LicenseSeat.Unity.Compile --configuration Release --no-restore
    ```
 
-3. **Tag the qualified commit.** Wait for CI and the native Unity checks
-   before pushing the matching tag. The tag makes the Unity package available
-   via Git and can trigger publication on [OpenUPM](https://openupm.com/packages/com.licenseseat.sdk/).
-   Confirm the version there before recommending a registry install.
-   ```
-   https://github.com/licenseseat/licenseseat-csharp.git?path=src/LicenseSeat.Unity#v1.0.0
+3. Wait for all required CI checks on the exact commit, including .NET 9 on
+   Linux, macOS and Windows, .NET Framework 4.8 on Windows, compatibility,
+   static Unity validation, coverage, analyzers, dependency audit and packaging.
+
+#### Stable NuGet release while Unity qualification is pending
+
+1. Select the fully checked commit on `origin/main`. For version `0.7.0`,
+   create the immutable Git tag `nuget/0_7_0` on that exact commit. Use
+   underscores between the three numbers. Keep the tag free of dots and
+   prerelease suffixes. Never move or reuse it. Do not create a GitHub release
+   or push `v0.7.0` for this step.
+2. Run the **Release** workflow manually (`workflow_dispatch`) on the marker
+   with publication disabled. For example, run this from the repository.
+
+   ```bash
+   gh workflow run release.yml --ref nuget/0_7_0 -f version=0.7.0 -f publish_to_nuget=false
    ```
 
-4. **Publish the GitHub release.** The Release workflow builds, tests and
-   attaches the NuGet package and symbols to the GitHub release.
+3. Check that the run used the intended commit and passed all checks. Dispatch
+   again with publication enabled and review the `nuget-publish` approval.
 
-5. **Publish to NuGet separately.** Manually run the Release workflow
-   (`workflow_dispatch`) from the matching tag (for example, `v1.0.0`).
-   Enter `1.0.0` as `version` and enable `publish_to_nuget`. That run builds
-   and validates its own package before publishing it to NuGet.org.
+   ```bash
+   gh workflow run release.yml --ref nuget/0_7_0 -f version=0.7.0 -f publish_to_nuget=true
+   ```
+
+   The publishing run builds and validates its own package and symbols. It
+   checks the marker, workflow commit and `origin/main` history again before
+   NuGet login. A branch run can only validate a build. Confirm the published
+   version on NuGet.org. Unity still requires the checks below.
+
+#### Combined release with Unity
+
+1. Run real Unity Editor, player and IL2CPP builds for every supported target
+   on the qualified commit. The static compatibility harness cannot replace
+   these checks.
+2. Only after those checks pass, push the matching immutable `vX.Y.Z` tag
+   (for example, `v0.7.0`). This makes the Unity package available via Git and
+   can trigger [OpenUPM](https://openupm.com/packages/com.licenseseat.sdk/)
+   publication. Confirm the registry version before recommending it.
+
+   ```
+   https://github.com/licenseseat/licenseseat-csharp.git?path=src/LicenseSeat.Unity#v0.7.0
+   ```
+
+3. Publish the GitHub release. The Release workflow builds, tests and attaches
+   the NuGet package and symbols. This event does not publish to NuGet.org.
+4. If this version is already on NuGet.org, skip the NuGet dispatch. Otherwise,
+   manually run **Release** from the matching `v0.7.0` tag with `version` set to
+   `0.7.0` and `publish_to_nuget` enabled.
 
 #### NuGet Trusted Publishing
 

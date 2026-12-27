@@ -64,7 +64,27 @@ def validate_entry_name(name: str) -> None:
         raise ValueError(f"forbidden sensitive file in package: {name}")
 
 
-def validate_package(package: Path, expected_version: str) -> None:
+def package_metadata(archive: zipfile.ZipFile, expected_version: str, expected_commit: str | None) -> ET.Element:
+    try:
+        if archive.getinfo("LicenseSeat.nuspec").file_size > 256 * 1024:
+            raise ValueError("nuspec exceeds the size limit")
+        root = ET.fromstring(archive.read("LicenseSeat.nuspec"))
+    except KeyError as error:
+        raise ValueError("LicenseSeat.nuspec is missing") from error
+    except ET.ParseError as error:
+        raise ValueError(f"nuspec XML is invalid: {error}") from error
+
+    metadata = child(root, "metadata")
+    if text_of(metadata, "id") != "LicenseSeat":
+        raise ValueError("unexpected NuGet package ID")
+    if text_of(metadata, "version") != expected_version:
+        raise ValueError("NuGet version does not match the requested release version")
+    if expected_commit is not None and child(metadata, "repository").get("commit") != expected_commit:
+        raise ValueError("NuGet repository commit does not match the checked-out source")
+    return metadata
+
+
+def validate_package(package: Path, expected_version: str, expected_commit: str | None = None) -> None:
     if package.suffix != ".nupkg" or package.name.endswith(".snupkg"):
         raise ValueError("input must be the primary .nupkg, not a symbol package")
     if package.stat().st_size > 2 * 1024 * 1024:
@@ -95,23 +115,8 @@ def validate_package(package: Path, expected_version: str) -> None:
             unexpected = sorted(set(names) - expected)
             raise ValueError(f"unexpected package contents; missing={missing}, unexpected={unexpected}")
 
-        try:
-            nuspec_bytes = archive.read("LicenseSeat.nuspec")
-        except KeyError as error:
-            raise ValueError("LicenseSeat.nuspec is missing") from error
-        if len(nuspec_bytes) > 256 * 1024:
-            raise ValueError("nuspec exceeds the size limit")
+        metadata = package_metadata(archive, expected_version, expected_commit)
 
-    try:
-        root = ET.fromstring(nuspec_bytes)
-    except ET.ParseError as error:
-        raise ValueError(f"nuspec XML is invalid: {error}") from error
-    metadata = child(root, "metadata")
-
-    if text_of(metadata, "id") != "LicenseSeat":
-        raise ValueError("unexpected NuGet package ID")
-    if text_of(metadata, "version") != expected_version:
-        raise ValueError("NuGet version does not match the requested release version")
     if text_of(metadata, "license") != "MIT":
         raise ValueError("NuGet package license is not MIT")
     if text_of(metadata, "readme") != "README.md":
@@ -139,7 +144,7 @@ def validate_package(package: Path, expected_version: str) -> None:
         raise ValueError(f"unexpected dependency graph: {actual_dependencies}")
 
 
-def validate_symbols(package: Path, expected_version: str) -> None:
+def validate_symbols(package: Path, expected_version: str, expected_commit: str | None = None) -> None:
     symbols = package.with_name(f"LicenseSeat.{expected_version}.snupkg")
     if not symbols.is_file():
         raise ValueError(f"symbol package is missing: {symbols.name}")
@@ -149,6 +154,7 @@ def validate_symbols(package: Path, expected_version: str) -> None:
     with zipfile.ZipFile(symbols) as archive:
         if archive.testzip() is not None:
             raise ValueError("symbol package CRC validation failed")
+        package_metadata(archive, expected_version, expected_commit)
         names = [entry.filename for entry in archive.infolist() if not entry.is_dir()]
         for name in names:
             validate_entry_name(name)
@@ -161,6 +167,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("package", type=Path)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--commit", help="Require the package and symbols to match this Git commit")
     args = parser.parse_args()
 
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", args.version):
@@ -169,8 +176,8 @@ def main() -> int:
         parser.error(f"package does not exist: {args.package}")
 
     try:
-        validate_package(args.package, args.version)
-        validate_symbols(args.package, args.version)
+        validate_package(args.package, args.version, args.commit)
+        validate_symbols(args.package, args.version, args.commit)
     except (OSError, ValueError, zipfile.BadZipFile) as error:
         print(f"NuGet package validation failed: {error}", file=sys.stderr)
         return 1

@@ -10,7 +10,7 @@ on:
         required: true
         type: string
       publish_to_nuget:
-        description: Publish the validated package to NuGet.org (run from the matching immutable tag)
+        description: Publish from vX.Y.Z (combined) or nuget/X_Y_Z (stable .NET only)
         required: true
         default: false
         type: boolean
@@ -38,50 +38,16 @@ jobs:
       - name: Checkout immutable release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Validate version and source metadata
         id: version
-        shell: bash
         env:
-          EVENT_NAME: ${{ github.event_name }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           REQUESTED_VERSION: ${{ inputs.version }}
           PUBLISH_TO_NUGET: ${{ inputs.publish_to_nuget }}
-          SOURCE_REF_NAME: ${{ github.ref_name }}
-          SOURCE_REF_TYPE: ${{ github.ref_type }}
-        run: |
-          if [ "$EVENT_NAME" = release ]; then
-            version=${RELEASE_TAG#v}
-          else
-            version=$REQUESTED_VERSION
-          fi
-
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
-            echo "::error::Invalid semantic version"
-            exit 1
-          fi
-
-          if [ "$EVENT_NAME" = workflow_dispatch ] && [ "$PUBLISH_TO_NUGET" = true ]; then
-            expected_tag="v${version}"
-            if [ "$SOURCE_REF_TYPE" != tag ] || [ "$SOURCE_REF_NAME" != "$expected_tag" ]; then
-              echo "::error::NuGet publication must be dispatched from immutable tag ${expected_tag}"
-              exit 1
-            fi
-          fi
-
-          project_version=$(sed -n 's:.*<Version>\([^<]*\)</Version>.*:\1:p' src/LicenseSeat/LicenseSeat.csproj | head -1)
-          unity_version=$(python3 -c 'import json; print(json.load(open("src/LicenseSeat.Unity/package.json", encoding="utf-8"))["version"])')
-          if [ "$version" != "$project_version" ] || [ "$version" != "$unity_version" ]; then
-            echo "::error::Release, SDK, and Unity package versions must match"
-            exit 1
-          fi
-          if ! grep -Fq "## [$version]" src/LicenseSeat.Unity/CHANGELOG.md; then
-            echo "::error::Unity changelog has no entry for the release version"
-            exit 1
-          fi
-
-          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+        run: ./scripts/validate-release-source.sh
 
   build:
     name: Build, test, and package once
@@ -91,6 +57,8 @@ jobs:
     steps:
       - name: Checkout validated source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
 
       - name: Setup .NET
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
@@ -151,6 +119,7 @@ jobs:
           ./scripts/validate-nuget-package.py
           "artifacts/packages/LicenseSeat.${RELEASE_VERSION}.nupkg"
           --version "$RELEASE_VERSION"
+          --commit "$GITHUB_SHA"
 
       - name: Upload validated release package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -175,6 +144,9 @@ jobs:
     steps:
       - name: Checkout validation script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
 
       - name: Setup .NET
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
@@ -194,6 +166,14 @@ jobs:
           ./scripts/validate-nuget-package.py
           "artifacts/packages/LicenseSeat.${RELEASE_VERSION}.nupkg"
           --version "$RELEASE_VERSION"
+          --commit "$GITHUB_SHA"
+
+      - name: Recheck release source after environment approval
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+          PUBLISH_TO_NUGET: ${{ inputs.publish_to_nuget }}
+        run: ./scripts/validate-release-source.sh
 
       - name: NuGet trusted-publishing login
         id: nuget-login
