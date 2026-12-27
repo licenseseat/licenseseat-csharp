@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
@@ -85,7 +86,7 @@ public sealed class FileLicenseStoreTests : IDisposable
 
         var reader = Task.Run(() =>
         {
-            // Readers must never block writers (FileShare.ReadWrite | Delete).
+            // Every read must observe a complete snapshot or an absent entry.
             for (var i = 0; i < 200; i++)
             {
                 var value = store.Read("licenseseat_offline_token");
@@ -97,6 +98,70 @@ public sealed class FileLicenseStoreTests : IDisposable
 
         Assert.Contains(store.Read("licenseseat_offline_token"), values);
         Assert.Empty(Directory.GetFiles(_directory, "*.tmp"));
+    }
+
+    [Fact]
+    public async Task ConcurrentStores_CanReadReplaceAndDeleteTheSameEntry()
+    {
+        const string entry = "licenseseat_license";
+        var first = new FileLicenseStore(_directory);
+        var second = new FileLicenseStore(_directory + Path.DirectorySeparatorChar);
+        var values = new[] { new string('a', 8192), new string('b', 16384) };
+        first.Write(entry, values[0]);
+
+        var operations = Enumerable.Range(0, 24).SelectMany(_ => new[]
+        {
+            Task.Run(() => first.Write(entry, values[0])),
+            Task.Run(() => second.Write(entry, values[1])),
+            Task.Run(() => second.Delete(entry)),
+            Task.Run(() =>
+            {
+                var value = first.Read(entry);
+                Assert.True(value == null || values.Contains(value));
+            })
+        });
+        await Task.WhenAll(operations);
+
+        first.Delete(entry);
+        Assert.Null(second.Read(entry));
+        second.Write(entry, values[1]);
+        Assert.Equal(values[1], first.Read(entry));
+        Assert.Empty(Directory.GetFiles(_directory, "*.tmp"));
+    }
+
+    [Fact]
+    public void Windows_ExclusiveHandleAndReadOnlyFilePreserveTheOriginalOnFailure()
+    {
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) return;
+
+        var store = new FileLicenseStore(_directory);
+        store.Write("entry", "original");
+        var path = Path.Combine(_directory, "entry.json");
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.ThrowsAny<IOException>(() => store.Read("entry"));
+            AssertCannotModify();
+        }
+
+        var attributes = File.GetAttributes(path);
+        try
+        {
+            File.SetAttributes(path, attributes | FileAttributes.ReadOnly);
+            AssertCannotModify();
+        }
+        finally
+        {
+            File.SetAttributes(path, attributes);
+        }
+
+        Assert.Equal("original", store.Read("entry"));
+        Assert.Empty(Directory.GetFiles(_directory, "*.tmp"));
+
+        void AssertCannotModify()
+        {
+            Assert.True(Record.Exception(() => store.Write("entry", "replacement")) is IOException or UnauthorizedAccessException);
+            Assert.True(Record.Exception(() => store.Delete("entry")) is IOException or UnauthorizedAccessException);
+        }
     }
 
 #if NET9_0_OR_GREATER

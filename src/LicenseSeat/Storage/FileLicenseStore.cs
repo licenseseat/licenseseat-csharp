@@ -2,6 +2,7 @@
 using System;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -29,6 +30,17 @@ namespace LicenseSeat
 
         private const string FileExtension = ".json";
         private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
+
+        // File.Replace can fail on Windows if another handle is replacing or
+        // deleting the same file. Share a bounded set of locks across stores.
+        // Entry names also cover directory aliases and Windows case variants.
+        private static readonly object[] EntryLocks = Enumerable.Range(0, 64).Select(_ => new object()).ToArray();
+
+        private static object EntryLock(string entryName)
+        {
+            var hash = StringComparer.OrdinalIgnoreCase.GetHashCode(entryName) & int.MaxValue;
+            return EntryLocks[hash % EntryLocks.Length];
+        }
 
         /// <summary>
         /// Creates a store rooted at <paramref name="directory"/>. The directory
@@ -137,14 +149,21 @@ namespace LicenseSeat
         public string? Read(string entryName)
         {
             var path = PathFor(entryName);
+            lock (EntryLock(entryName))
+            {
+                return ReadFile(path);
+            }
+        }
 
+        private static string? ReadFile(string path)
+        {
             // No File.Exists pre-check: it returns false for a file that exists
             // but is not accessible, which would turn "cannot read the device
             // record" into "no device record" and activate a new device. Only a
             // genuinely missing file or directory means absent; anything else
             // throws and is treated as a (possibly transient) read fault.
             // On Windows (notably .NET Framework) opening the file while a
-            // concurrent File.Replace swaps it is a sharing violation; retry
+            // different process replaces it can cause a sharing violation; retry
             // briefly, exactly like Write and Delete, before reporting a fault.
             FileStream opened;
             for (var attempt = 1; ; attempt++)
@@ -168,8 +187,7 @@ namespace LicenseSeat
                 }
             }
 
-            // Share write and delete so a concurrent atomic replace (or a
-            // revocation's delete) is never blocked by a reader on Windows.
+            // Allow other processes to write or delete while this handle is open.
             using var stream = opened;
             if (stream.Length > MaxEntryBytes)
             {
@@ -217,7 +235,11 @@ namespace LicenseSeat
                     stream.Flush(true);
                 }
 
-                Replace(temporaryPath, path);
+                // Only publishing the flushed file touches the shared destination.
+                lock (EntryLock(entryName))
+                {
+                    Replace(temporaryPath, path);
+                }
             }
             finally
             {
@@ -229,6 +251,14 @@ namespace LicenseSeat
         public void Delete(string entryName)
         {
             var path = PathFor(entryName);
+            lock (EntryLock(entryName))
+            {
+                DeleteFile(path);
+            }
+        }
+
+        private static void DeleteFile(string path)
+        {
             for (var attempt = 1; ; attempt++)
             {
                 try
