@@ -1,6 +1,7 @@
 # Installation Guide
 
-This guide covers all methods for installing the LicenseSeat Unity SDK.
+The released Unity package is `v0.6.0`. NuGet releases for .NET ship separately.
+Keep Unity pinned to the reviewed Unity release.
 
 ## Requirements
 
@@ -20,19 +21,12 @@ The simplest way to install the SDK is via Git URL in the Unity Package Manager.
 4. Enter the following URL:
 
 ```
-https://github.com/licenseseat/licenseseat-csharp.git?path=src/LicenseSeat.Unity
+https://github.com/licenseseat/licenseseat-csharp.git?path=src/LicenseSeat.Unity#v0.6.0
 ```
 
 5. Click **Add**
 
-#### Specifying a Version
-
-To lock to a specific version, append a published tag. The examples below use
-0.7.0. Check that the version is available from your chosen source first.
-
-```
-https://github.com/licenseseat/licenseseat-csharp.git?path=src/LicenseSeat.Unity#v0.7.0
-```
+The tag suffix pins the reviewed release. Keep it when copying the URL.
 
 ### Method 2: manifest.json
 
@@ -41,20 +35,14 @@ Add the package directly to your `Packages/manifest.json` file:
 ```json
 {
   "dependencies": {
-    "com.licenseseat.sdk": "https://github.com/licenseseat/licenseseat-csharp.git?path=src/LicenseSeat.Unity"
+    "com.licenseseat.sdk": "https://github.com/licenseseat/licenseseat-csharp.git?path=src/LicenseSeat.Unity#v0.6.0"
   }
 }
 ```
 
 ### Method 3: OpenUPM
 
-If you prefer using OpenUPM:
-
-```bash
-openupm add com.licenseseat.sdk
-```
-
-Or add the scoped registry to your `manifest.json`:
+Merge the scoped registry and pinned dependency into `Packages/manifest.json`.
 
 ```json
 {
@@ -66,7 +54,7 @@ Or add the scoped registry to your `manifest.json`:
     }
   ],
   "dependencies": {
-    "com.licenseseat.sdk": "0.7.0"
+    "com.licenseseat.sdk": "0.6.0"
   }
 }
 ```
@@ -98,8 +86,9 @@ After installation:
    - Right-click in Project window
    - Select **Create > LicenseSeat > Settings**
    - Configure your restricted SDK API key and product slug
-   - Use only a client credential scoped to `licenses:validate`; settings assets
-     are embedded in player builds and are not secret storage
+   - Grant `licenses:activate` and `licenses:validate`. Include `licenses:heartbeat`
+     for the default timer, `licenses:deactivate` for seat release and
+     `licenses:offline_token` for signed tokens. Keep secret keys out of settings.
 
 2. **Add to Scene**
    - Create an empty GameObject
@@ -110,19 +99,9 @@ See the [Quick Start Guide](quickstart.md) for next steps.
 
 ## Updating the SDK
 
-### Via Package Manager
-
-1. Open **Window > Package Manager**
-2. Select "LicenseSeat SDK"
-3. Click **Update** (if available)
-
-### Via manifest.json
-
-Change the version tag in the URL:
-
-```json
-"com.licenseseat.sdk": "https://github.com/licenseseat/licenseseat-csharp.git?path=src/LicenseSeat.Unity#v0.7.0"
-```
+Review the Unity release notes and test your target player before changing
+the pin in `Packages/manifest.json`. A NuGet version alone cannot identify
+a published Unity package.
 
 ## Uninstalling
 

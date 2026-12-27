@@ -8,16 +8,15 @@ transport failure prevents online validation.
 
 ## Setup
 
-1. Configure `LicenseSeatSettings` with:
-   - a restricted SDK credential scoped to `licenses:validate`;
-   - the product slug;
-   - `OfflineFallbackMode.NetworkOnly`;
-   - an appropriate `MaxOfflineDays` value.
+1. Set the product slug, `OfflineFallbackMode.NetworkOnly` and a positive
+   `MaxOfflineDays` on `LicenseSeatSettings`. Use a publishable key with
+   `licenses:activate`, `licenses:validate`, `licenses:heartbeat` and
+   `licenses:offline_token`.
 2. Activate and validate once while online so the current process can fetch the
    signed offline token and its public key.
 3. Attach `OfflineLicenseManager` and wire its text and validation-button fields.
-4. Interrupt networking, then press Validate. A successful result explicitly
-   reports `result.Offline == true`.
+4. Interrupt networking, then press Validate. A successful offline check
+   requires `result.Valid && result.Offline`.
 
 The built-in cache is memory-only. Restarting the application discards the
 license, token, key, and clock state, so this sample does not demonstrate an
