@@ -17,27 +17,46 @@ Official C# SDK for the [LicenseSeat](https://licenseseat.com) licensing platfor
 dotnet add package LicenseSeat
 ```
 
-**Use:**
+**Restore on startup**
+
 ```csharp
 using LicenseSeat;
 
-var client = new LicenseSeatClient(new LicenseSeatClientOptions
+using var client = new LicenseSeatClient(new LicenseSeatClientOptions
 {
-    ApiKey = "your-api-key",
-    ProductSlug = "your-product"
+    ApiKey = "your-publishable-key",
+    ProductSlug = "your-product",
+    LicenseStore = FileLicenseStore.ForApplication("YourApp"),
+    AutoInitialize = false // This example awaits validation itself.
 });
 
-// Activate a license
-var license = await client.ActivateAsync("XXXX-XXXX-XXXX-XXXX");
-
-// Check entitlements
-if (client.HasEntitlement("pro-features"))
+var license = client.GetCurrentLicense();
+if (license == null)
 {
-    // Enable pro features
+    // Ask once in your activation UI. Keep the key out of logs.
+    license = await client.ActivateAsync(PromptForLicenseKey());
+}
+
+// The restored record starts pending. Check the actual result.
+var result = await client.ValidateAsync(license.Key);
+if (result.Valid && client.HasEntitlement("premium"))
+{
+    // Enable premium features.
 }
 ```
 
-That's it. You're licensed.
+`PromptForLicenseKey()` represents your app's activation UI. The
+[desktop sample](samples/Desktop) builds for .NET Framework 4.8 and .NET 9.
+It covers hidden key entry, startup, validation, entitlements, signed offline
+access, and explicit deactivation. Closing a window should keep the activation.
+
+On Linux, `FileLicenseStore.ForApplication` follows the runtime's local data
+directory (`$XDG_DATA_HOME` or `~/.local/share`). On a first install, .NET 7+
+can resolve a missing directory under an existing private home (mode `0700`).
+The first write creates the directories. If the runtime cannot verify that
+location, the factory throws `InvalidOperationException`. Provision a private
+local data directory or pass an approved absolute path to `new FileLicenseStore(path)`.
+Keep license files out of shared or temporary directories.
 
 > [!IMPORTANT]
 > Use only a restricted client key scoped to `licenses:validate`. Any credential embedded in a desktop, mobile, game, or WebGL build can be extracted; never ship an administrator or server-write key. Treat end-user license keys as secrets as well: keep them out of URLs, logs, crash reports, analytics, and API responses.
@@ -105,53 +124,26 @@ openupm add com.licenseseat.sdk
 
 **Pin to a version:**
 ```
-https://github.com/licenseseat/licenseseat-csharp.git?path=src/LicenseSeat.Unity#v0.6.0
+https://github.com/licenseseat/licenseseat-csharp.git?path=src/LicenseSeat.Unity#v0.7.0
 ```
 
 ## Usage Examples
 
 ### Basic Client
 
-```csharp
-using LicenseSeat;
+The startup example above uses a per-user `FileLicenseStore` and awaits one
+validation. If you prefer automatic startup validation, keep `AutoInitialize`
+enabled and subscribe to lifecycle events before calling `Initialize()`
+on a manually initialized client. Never unlock from a stored key alone.
 
-var client = new LicenseSeatClient(new LicenseSeatClientOptions
-{
-    ApiKey = "your-api-key",
-    ProductSlug = "your-product"
-});
+Call `await client.DeactivateAsync()` only when the user explicitly releases
+a seat. A validation refusal or a network failure is not a request for a new seat.
 
-// Activate a license (binds to this device)
-var license = await client.ActivateAsync("LICENSE-KEY");
-Console.WriteLine("License activated"); // Never log or return the license key.
-Console.WriteLine($"Status: {license.Status}");
-Console.WriteLine($"Plan: {license.PlanKey}");
-
-// Validate a license (check if it's valid without activating)
-var result = await client.ValidateAsync("LICENSE-KEY");
-if (result.Valid)
-{
-    Console.WriteLine("License is valid!");
-    Console.WriteLine($"Active Seats: {result.License?.ActiveSeats}/{result.License?.SeatLimit}");
-}
-else
-{
-    Console.WriteLine($"Invalid: {result.Code} - {result.Message}");
-}
-
-// Check entitlements
-if (client.HasEntitlement("premium"))
-{
-    // Unlock premium features
-}
-
-// Get current status
-var status = client.GetStatus();
-Console.WriteLine($"Status: {status.StatusType}");
-
-// Deactivate when done (frees up a seat)
-await client.DeactivateAsync();
-```
+If the server already removed the activation, HTTP 404 with `activation_not_found`
+completes deactivation and clears the local activation and offline token. For
+older servers, both the code `not_found` and the message `Activation not found.`
+must match exactly. Other 404 responses raise `ApiException` and leave the
+local session intact.
 
 ### Static API (Singleton)
 
@@ -163,19 +155,20 @@ using LicenseSeat;
 // Configure once at startup
 LicenseSeat.LicenseSeat.Configure("your-api-key", "your-product", options =>
 {
-    options.AutoValidateInterval = TimeSpan.FromHours(1);
+    options.LicenseStore = FileLicenseStore.ForApplication("YourApp");
+    options.AutoInitialize = false;
 });
 
-// Use anywhere in your app
-await LicenseSeat.LicenseSeat.Activate("LICENSE-KEY");
+var license = LicenseSeat.LicenseSeat.GetCurrentLicense()
+    ?? await LicenseSeat.LicenseSeat.Activate(PromptForLicenseKey());
+var result = await LicenseSeat.LicenseSeat.Validate(license.Key);
 
-if (LicenseSeat.LicenseSeat.HasEntitlement("premium"))
+if (result.Valid && LicenseSeat.LicenseSeat.HasEntitlement("premium"))
 {
     // Premium features
 }
 
 var status = LicenseSeat.LicenseSeat.GetStatus();
-var license = LicenseSeat.LicenseSeat.GetCurrentLicense();
 
 // Cleanup on exit
 LicenseSeat.LicenseSeat.Shutdown();
@@ -249,53 +242,88 @@ client.Events.On(LicenseSeatEvents.HeartbeatError, data =>
 
 ### Offline Validation
 
+Enable `OfflineFallbackMode.NetworkOnly` and set `MaxOfflineDays` to a positive
+value (1–36,600). The default mode is `Disabled`. A limit of `0` also disables
+offline fallback. The SDK counts days from the token's signed issue time.
+
+Keep one client alive while the app runs and dispose it at shutdown. Supply
+your app's configuration and the matching public signing key and ID. This
+example turns off automatic initialization so you can subscribe before
+activation and await validation yourself.
+
 ```csharp
-var client = new LicenseSeatClient(new LicenseSeatClientOptions
+using System;
+using System.Threading.Tasks;
+using LicenseSeat;
+
+public static class OfflineLicensing
 {
-    ApiKey = "your-api-key",
-    ProductSlug = "your-product",
-    OfflineFallbackMode = OfflineFallbackMode.NetworkOnly,
-    MaxOfflineDays = 14,  // Allow 14 days without a successful online validation
+    public static LicenseSeatClient Create(
+        string apiKey, string productSlug, string signingKeyId, string signingPublicKey)
+    {
+        var client = new LicenseSeatClient(new LicenseSeatClientOptions
+        {
+            ApiKey = apiKey,
+            ProductSlug = productSlug,
+            AutoInitialize = false,
+            OfflineFallbackMode = OfflineFallbackMode.NetworkOnly,
+            MaxOfflineDays = 14,
+            LicenseStore = FileLicenseStore.ForApplication("YourApp"),
+            SigningKeyId = signingKeyId,
+            SigningPublicKey = signingPublicKey
+        });
+        client.Events.On(LicenseSeatEvents.OfflineLicenseReady, _ =>
+            Console.WriteLine("Offline token received for this session"));
+        return client;
+    }
 
-    // Survive app and OS restarts (0.6.0+). Without a store, state is memory-only.
-    LicenseStore = FileLicenseStore.ForApplication("YourApp"),
+    public static async Task<bool> CheckSavedLicenseAsync(LicenseSeatClient client)
+    {
+        var saved = client.GetCurrentLicense();
+        if (saved == null) return false;
 
-    // Required to verify offline after a restart: GET /api/v1/signing_keys/{kid}
-    SigningKeyId = "your-signing-key-id",
-    SigningPublicKey = "BASE64_RAW_32_BYTE_ED25519_PUBLIC_KEY"
-});
-
-// Validate - falls back to the persisted offline token if the network fails
-var result = await client.ValidateAsync("LICENSE-KEY");
-if (result.Offline)
-{
-    Console.WriteLine("Validated offline with the signed offline token");
+        var result = await client.ValidateAsync(saved.Key);
+        if (result.Valid && result.Offline)
+            Console.WriteLine("Validated offline");
+        return result.Valid;
+    }
 }
 ```
 
-After activation the SDK fetches an Ed25519-signed offline token and refreshes it
-after each successful online validation of a restored session and every
-`OfflineLicenseRefreshInterval`. Offline fallback (network failures only, never an
-authoritative server rejection):
-- Verifies the token signature, canonical payload, license, product and device claims
-- Checks token expiry (`exp`), not-before (`nbf`) and the license's own expiry
-- Enforces `MaxOfflineDays` from the token's issue time
-- Detects clock rollback, including across restarts when a store is configured
-- Returns the entitlements signed into the token
+On first use, call `await client.ActivateAsync(licenseKey)` with the user's key.
+Activation schedules a background token download. Successful online
+validation can renew a missing or aging token. The periodic refresh interval
+(`OfflineLicenseRefreshInterval`) defaults to 72 hours.
 
-**Persistence (`LicenseStore`).** `FileLicenseStore` writes small JSON files to
-`%LOCALAPPDATA%\YourApp\LicenseSeat` (or the platform equivalent), atomically. It
-stores the activation (license key, device and activation time only), the device
-fingerprint, the signed offline token and the clock-rollback floor. Nothing read back
-grants access on its own: the token is re-verified on every use; status, expiry,
-entitlements and validation results are never restored (a restored license is
-`Pending` until validated); and **signing keys are never persisted** (local files are
-writable by whoever the signature protects against), which is why an offline restart
-needs the pinned `SigningPublicKey`. Without the pin, a restarted app validates online
-and re-establishes the key in memory; only a cold start with no network fails closed
-with `no_public_key`. An online `valid: false`, `Reset()`, `PurgeCachedLicense()` and
-deactivation delete the token. Implement `ILicenseStore` yourself for encrypted (e.g.
-DPAPI) or Unity `persistentDataPath` storage.
+**What ready means.** `LicenseSeatEvents.OfflineLicenseReady` reports a
+signature-checked token in memory. It can fire without a store or after a
+write fails. To check restart behavior, close the app, disconnect the network,
+reopen it under the same user and device configuration, and validate the
+saved license. A restored activation starts as `Pending`. Require both
+`result.Valid` and `result.Offline` for a successful offline check. An offline
+failure also sets `Offline`, with a reason in `Code`.
+
+`ValidateAsync` tries the server first. Only network failures can trigger
+offline fallback. Handle API exceptions separately. A server rejection
+cannot be replaced by a cached grant. A successful offline result exposes
+`ActiveEntitlements` and can have a null `License`. An absent displayed expiry
+does not establish a perpetual license.
+
+**Persistence.** Without a `LicenseStore`, cached state lasts only for the
+session. `FileLicenseStore` writes under `%LOCALAPPDATA%\YourApp\LicenseSeat`
+or the platform equivalent. The store can hold the activation identity and
+time, a reported license expiry cap, the installation record, the signed
+token, a clock-rollback floor and a current denial. Each write can fail
+independently. Implement `ILicenseStore` for encrypted storage or a Unity
+`persistentDataPath` location.
+
+The SDK keeps fetched signing keys in memory. For a disconnected restart,
+supply a trusted `SigningPublicKey` and matching `SigningKeyId` in the app.
+Provision the pair from `GET /api/v1/signing_keys/{key_id}` while online.
+A missing token can return `no_offline_license`, and an unavailable matching
+public key can return `no_public_key`. Reconnect to validate and refresh
+before trying again. Validation checks the signed token, license, product,
+device and time bounds on each offline use.
 
 **Device fingerprint.** The default fingerprint is unchanged from 0.5.x
 (`sha256(machine:user:osVersion)`), so upgrading keeps every existing activation. With
@@ -308,9 +336,9 @@ option, which always wins. If the stored device record exists but cannot be read
 (e.g. locked by antivirus), `ActivateAsync` throws `device_identity_unavailable` rather
 than activating a new device; retry.
 
-**Limits of offline enforcement.** The offline window is bounded by signed values:
-the token's `exp`, the license expiry (and any shorter expiry the server reported in
-this process), and `MaxOfflineDays` from the token's issue time. Clock-rollback
+**Limits of offline enforcement.** The earliest applicable deadline wins.
+The SDK checks token expiry (`exp`), signed license expiry, any earlier
+server expiry the client has retained, and `MaxOfflineDays` from issue. Clock-rollback
 detection persists a last-seen floor, and a token is not restored without it, but a
 user who both edits the store and turns the system clock back can replay an old token
 within its signed window, and restoring a complete earlier snapshot of the store
@@ -376,14 +404,16 @@ Full Unity docs: [src/LicenseSeat.Unity/README.md](src/LicenseSeat.Unity/README.
 | `ProductSlug`          | --                                 | Your product identifier **(required)**        |
 | `ApiBaseUrl`           | `https://licenseseat.com/api/v1`   | API endpoint                                  |
 | `AutoValidateInterval` | 1 hour                             | Background validation interval (0 = disabled) |
+| `NetworkRecheckInterval` | 30 seconds | Retry a disconnected installation with automatic validation or, if only heartbeat is enabled, a heartbeat. No polling if both are disabled. |
 | `HeartbeatInterval`    | 5 minutes                          | Background heartbeat interval (0 = disabled)  |
 | `TelemetryEnabled`     | `true`                             | Send device telemetry with API requests       |
+| `SoftwareVersion`      | `null`                             | Explicit version for licensing, independent of telemetry |
 | `AppVersion`           | auto-detected                      | Your app version for telemetry                |
 | `AppBuild`             | auto-detected                      | Your app build identifier for telemetry       |
 | `MaxRetries`           | 3                                  | Retry attempts for failed requests            |
 | `RetryDelay`           | 1 second                           | Base delay between retries                    |
 | `OfflineFallbackMode`  | `Disabled`                         | Offline validation mode                       |
-| `MaxOfflineDays`       | 0                                  | Offline grace period (0 = disabled)           |
+| `MaxOfflineDays`       | 0                                  | Token age cap from issue (0 = disabled)      |
 | `LicenseStore`         | `null` (memory only)               | Durable storage, e.g. `FileLicenseStore`      |
 | `SigningKeyId`         | `null`                             | Pinned signing key ID (with `SigningPublicKey`) |
 | `SigningPublicKey`     | `null`                             | Pinned Ed25519 key for offline after restart  |
@@ -520,7 +550,7 @@ The SDK collects device telemetry and sends it with API requests to help you und
 | Field             | Example                        | Description                              |
 | ----------------- | ------------------------------ | ---------------------------------------- |
 | `sdk_name`        | `csharp`                       | SDK identifier (always "csharp")         |
-| `sdk_version`     | `0.6.0`                        | SDK version                              |
+| `sdk_version`     | `0.7.0`                        | SDK version                              |
 | `os_name`         | `Windows`                      | Operating system (Windows, macOS, Linux) |
 | `os_version`      | `10.0.22631.0`                 | Operating system version                 |
 | `platform`        | `native`                       | Runtime platform (`native` or `unity`)   |
@@ -563,7 +593,13 @@ var client = new LicenseSeatClient(new LicenseSeatClientOptions
 });
 ```
 
-When telemetry is disabled, no device information is sent with API requests. License activation, validation, and heartbeat continue to work normally.
+Disabling telemetry omits the optional telemetry payload. License and device
+identifiers required for licensing still travel with the request. An explicit
+`SoftwareVersion` (1–64 visible ASCII characters) is sent separately as
+`software_version` on activation, validation, heartbeats and offline-grant requests.
+Check `result.Valid` on HTTP 200 too. A result with `version_not_entitled`
+means that version is outside the plan. The `updates` entitlement can expose
+an inclusive `MinimumVersion` and an exclusive `BelowVersion`.
 
 ## Documentation
 
@@ -730,25 +766,21 @@ This repo contains two packages:
    ./scripts/validate-unity-package.sh
    ```
 
-3. **Tag and release:**
-   ```bash
-   git add -A && git commit -m "Release v1.0.0"
-   git tag v1.0.0 && git push origin main v1.0.0
-   gh release create v1.0.0 --title "v1.0.0" --generate-notes
-   ```
-
-4. **Automatic:** CI publishes to NuGet. Unity is available via Git tag:
+3. **Tag the qualified commit.** Wait for CI and the native Unity checks
+   before pushing the matching tag. The tag makes the Unity package available
+   via Git and can trigger publication on [OpenUPM](https://openupm.com/packages/com.licenseseat.sdk/).
+   Confirm the version there before recommending a registry install.
    ```
    https://github.com/licenseseat/licenseseat-csharp.git?path=src/LicenseSeat.Unity#v1.0.0
    ```
 
-#### OpenUPM (One-Time)
+4. **Publish the GitHub release.** The Release workflow builds, tests and
+   attaches the NuGet package and symbols to the GitHub release.
 
-1. Go to [openupm.com/packages/add](https://openupm.com/packages/add/)
-2. Submit: `https://github.com/licenseseat/licenseseat-csharp`
-3. OpenUPM auto-detects `src/LicenseSeat.Unity/package.json`
-
-After approval, new tags are automatically published.
+5. **Publish to NuGet separately.** Manually run the Release workflow
+   (`workflow_dispatch`) from the matching tag (for example, `v1.0.0`).
+   Enter `1.0.0` as `version` and enable `publish_to_nuget`. That run builds
+   and validates its own package before publishing it to NuGet.org.
 
 #### NuGet Trusted Publishing
 
@@ -771,4 +803,4 @@ Setup:
 
 ## License
 
-MIT - see [LICENSE](LICENSE)
+MIT - see [LICENSE.txt](https://github.com/licenseseat/licenseseat-csharp/blob/main/LICENSE.txt)

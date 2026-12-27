@@ -1,6 +1,9 @@
 #nullable enable
 using System;
+using System.Globalization;
 using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace LicenseSeat
@@ -50,7 +53,9 @@ namespace LicenseSeat
         /// Creates a store in the current user's local (non-roaming) application
         /// data folder: <c>%LOCALAPPDATA%\{applicationName}\LicenseSeat</c> on
         /// Windows, <c>~/.local/share/{applicationName}/LicenseSeat</c> on Linux
-        /// and the equivalent on macOS.
+        /// and the equivalent on macOS. A fresh Linux data directory under a
+        /// private home is created on the first write, when the runtime can
+        /// verify its existing parents. The factory never creates a directory.
         /// </summary>
         /// <param name="applicationName">
         /// A safe folder name for your application (<c>[A-Za-z0-9._-]</c>,
@@ -64,13 +69,68 @@ namespace LicenseSeat
                 throw new ArgumentException("Application name must be a safe identifier no longer than 64 bytes.", nameof(applicationName));
             }
 
-            var root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string? root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrEmpty(root) && RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                root = GetFreshLinuxDataRoot();
+            }
+
             if (string.IsNullOrEmpty(root))
             {
                 throw new InvalidOperationException("The local application data folder is not available on this system.");
             }
 
             return new FileLicenseStore(Path.Combine(root, applicationName, "LicenseSeat"));
+        }
+
+        // A clean Linux profile can lack ~/.local/share. Ask the runtime for
+        // its XDG-aware path without creating it or choosing a fallback folder.
+        private static string? GetFreshLinuxDataRoot()
+        {
+            var home = Environment.GetEnvironmentVariable("HOME")?.TrimEnd('/');
+            var data = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData,
+                Environment.SpecialFolderOption.DoNotVerify).TrimEnd('/');
+            if (home == null || !Path.IsPathRooted(home) ||
+                !data.StartsWith(home + "/", StringComparison.Ordinal) ||
+                Path.GetFullPath(home) != home || Path.GetFullPath(data) != data)
+            {
+                return null;
+            }
+
+            // GetUnixFileMode is available on .NET 7+, outside .NET Standard 2.0.
+            // If permissions cannot be checked, keep the existing unavailable result.
+            var readMode = typeof(File).GetMethod("GetUnixFileMode", new[] { typeof(string) });
+            if (readMode == null) return null;
+
+            var path = home;
+            try
+            {
+                while (true)
+                {
+                    var attributes = File.GetAttributes(path);
+                    const FileAttributes mask = FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.ReadOnly;
+                    if (path == data || (attributes & mask) != FileAttributes.Directory) return null;
+
+                    var mode = Convert.ToInt32(readMode.Invoke(null, new object[] { path }), CultureInfo.InvariantCulture);
+                    const int ownerRwx = 0x1C0; // 0700
+                    const int groupOrOtherWrite = 0x12; // 0022
+                    const int groupOrOtherAccess = 0x3F; // 0077
+                    if ((mode & ownerRwx) != ownerRwx ||
+                        (mode & (path == home ? groupOrOtherAccess : groupOrOtherWrite)) != 0) return null;
+
+                    int end = data.IndexOf('/', path.Length + 1);
+                    path = end < 0 ? data : data.Substring(0, end);
+                }
+            }
+            catch (FileNotFoundException) when (path != home)
+            {
+                // All existing ancestors are suitable. Write will create the rest.
+                return data;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is TargetInvocationException)
+            {
+                return null;
+            }
         }
 
         /// <inheritdoc />

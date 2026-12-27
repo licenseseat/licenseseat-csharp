@@ -41,7 +41,7 @@ namespace LicenseSeat
         /// <summary>
         /// The current SDK version.
         /// </summary>
-        public const string SdkVersion = "0.6.0";
+        public const string SdkVersion = "0.7.0";
 
         private readonly LicenseSeatClientOptions _options;
         private readonly ApiClient _apiClient;
@@ -53,26 +53,22 @@ namespace LicenseSeat
 
         private Timer? _validationTimer;
         private Timer? _heartbeatTimer;
-#pragma warning disable CS0414, CA1805 // Field reserved for future connectivity polling
-        private Timer? _connectivityTimer = null;
-#pragma warning restore CS0414, CA1805
+        private Timer? _connectivityTimer;
         private Timer? _offlineRefreshTimer;
-        private string? _currentAutoLicenseKey;
         private readonly Func<DeviceInputs?> _deviceEnvironment;
-        // Bumped whenever authority is withdrawn or a new session starts, so a
-        // background offline sync that began earlier cannot write a token back.
+        // A replaced or cleared installation supersedes pending seat changes.
+        // A denial invalidates older validation, heartbeat and token work,
+        // but must not cancel an in-flight upgrade to a different license.
+        private int _installationGeneration;
         private int _sessionGeneration;
         // Unix seconds until which the last successful offline verification
         // holds (min of token exp, license expiry and MaxOfflineDays); 0 when
         // the current validation is not offline.
         private long _offlineAuthorityUntil;
-        // Set when an offline sync was requested while another was running;
-        // the running sync starts another pass when it finishes.
-        private int _offlineSyncPending;
+        private int? _offlineSyncGeneration;
         private int _autoValidationRunning;
         private int _heartbeatRunning;
-        private int _offlineSyncRunning;
-        private bool _isOnline = true;
+        private volatile bool _isOnline = true;
         private bool _disposed;
 
         /// <summary>
@@ -162,24 +158,28 @@ namespace LicenseSeat
             ThrowIfDisposed();
             Log("LicenseSeat SDK initialized");
 
-            var cachedLicense = _cache.GetLicense();
+            License? cachedLicense;
+            int installation;
+            lock (_lock)
+            {
+                cachedLicense = _cache.GetLicense();
+                installation = _installationGeneration;
+            }
             if (cachedLicense != null)
             {
                 _eventBus.Emit(LicenseSeatEvents.LicenseLoaded, cachedLicense);
 
                 // Start auto-validation and heartbeat if API key is configured
-                if (!string.IsNullOrEmpty(_options.ApiKey))
+                if (!string.IsNullOrEmpty(_options.ApiKey) &&
+                    StartSessionTimers(cachedLicense.Key, installation))
                 {
-                    StartAutoValidation(cachedLicense.Key);
-                    StartHeartbeat(cachedLicense.Key);
-                    StartOfflineRefresh(cachedLicense.Key);
 
                     // Validate in background
                     _ = Task.Run(async () =>
                     {
                         try
                         {
-                            await ValidateAsync(cachedLicense.Key, cancellationToken: _lifetimeToken)
+                            await ValidateCoreAsync(cachedLicense.Key, null, installation, _lifetimeToken)
                                 .ConfigureAwait(false);
                         }
                         catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested)
@@ -220,6 +220,8 @@ namespace LicenseSeat
             ValidateLicenseKey(licenseKey, nameof(licenseKey));
 
             options ??= new ActivationOptions();
+            var installation = Volatile.Read(ref _installationGeneration);
+            var generation = Volatile.Read(ref _sessionGeneration);
             var deviceId = ResolveActivationFingerprint(options.DeviceId, out var derivedFromOsVersion);
             ValidateFingerprint(deviceId, nameof(options));
 
@@ -240,6 +242,12 @@ namespace LicenseSeat
 
             try
             {
+                operationToken.ThrowIfCancellationRequested();
+                if (installation != Volatile.Read(ref _installationGeneration))
+                {
+                    throw new LicenseException("The license session changed before activation.", "superseded");
+                }
+
                 var response = await _apiClient.PostAsync<ActivationRequest, ActivationResponse>(
                     $"/products/{EncodePathSegment(_options.ProductSlug!)}/licenses/activate",
                     request,
@@ -255,16 +263,33 @@ namespace LicenseSeat
 
                 license.LastValidated = DateTimeOffset.UtcNow;
 
-                WithdrawOfflineAuthority();
-                _cache.ClearDenial(licenseKey);
-                _cache.SetLicense(license);
-                _cache.SetDeviceId(deviceId, derivedFromOsVersion);
-                _cache.UpdateValidation(new ValidationResult { Valid = true, Optimistic = true });
+                lock (_lock)
+                {
+                    if (installation != _installationGeneration ||
+                        (generation != _sessionGeneration && AppliesToCurrentDevice(licenseKey, deviceId)))
+                    {
+                        throw new LicenseException(
+                            "The session changed during activation. Check your seats before retrying.", "superseded");
+                    }
+
+                    installation = ++_installationGeneration;
+                    WithdrawOfflineAuthority();
+                    _cache.ClearDenial(licenseKey);
+                    _cache.SetLicense(license);
+                    _cache.SetDeviceId(deviceId, derivedFromOsVersion);
+                    _cache.UpdateValidation(new ValidationResult
+                    {
+                        Valid = true,
+                        Optimistic = true,
+                        ActiveEntitlements = license.ActiveEntitlements
+                    }, licenseKey, deviceId);
+                }
 
                 // Start auto-validation and heartbeat
-                StartAutoValidation(licenseKey);
-                StartHeartbeat(licenseKey);
-                StartOfflineRefresh(licenseKey);
+                if (!StartSessionTimers(licenseKey, installation))
+                {
+                    throw new LicenseException("The license session changed during activation.", "superseded");
+                }
 
                 // Sync offline assets in background only when local policy
                 // explicitly grants bounded offline authority.
@@ -278,10 +303,7 @@ namespace LicenseSeat
             }
             catch (Exception ex)
             {
-                if (ex is ApiException deniedError && deniedError.StatusCode != 0 && IsAuthoritativeDenial(deniedError.Code))
-                {
-                    RecordAuthoritativeDenial(licenseKey, deniedError.Code!, deniedError.Message);
-                }
+                RecordIfAuthoritativeDenial(licenseKey, deviceId, generation, ex);
 
                 _eventBus.Emit(LicenseSeatEvents.ActivationError, new { LicenseKey = licenseKey, Error = ex });
                 throw;
@@ -296,10 +318,17 @@ namespace LicenseSeat
         /// <param name="cancellationToken">Cancellation token.</param>
         /// <returns>The validation result.</returns>
         /// <exception cref="ApiException">When the API request fails and offline fallback is not available.</exception>
-        public async Task<ValidationResult> ValidateAsync(
+        public Task<ValidationResult> ValidateAsync(
             string licenseKey,
             ValidationOptions? options = null,
             CancellationToken cancellationToken = default)
+            => ValidateCoreAsync(licenseKey, options, null, cancellationToken);
+
+        private async Task<ValidationResult> ValidateCoreAsync(
+            string licenseKey,
+            ValidationOptions? options,
+            int? installation,
+            CancellationToken cancellationToken)
         {
             using var operationCancellation = CreateOperationCancellation(cancellationToken);
             var operationToken = operationCancellation.Token;
@@ -312,11 +341,24 @@ namespace LicenseSeat
             ValidateLicenseKey(licenseKey, nameof(licenseKey));
 
             options ??= new ValidationOptions();
+            int generation;
+            string? fingerprint;
+            lock (_lock)
+            {
+                if (installation.HasValue && installation != _installationGeneration)
+                {
+                    return new ValidationResult { Valid = false, Code = "superseded" };
+                }
+                generation = _sessionGeneration;
+                fingerprint = options.DeviceId ?? _cache.GetDeviceId() ?? _options.DeviceId;
+            }
             _eventBus.Emit(LicenseSeatEvents.ValidationStart, new { LicenseKey = licenseKey });
-
+            if (generation != Volatile.Read(ref _sessionGeneration))
+            {
+                return new ValidationResult { Valid = false, Code = "superseded" };
+            }
             try
             {
-                var fingerprint = options.DeviceId ?? _cache.GetDeviceId() ?? _options.DeviceId;
                 if (fingerprint != null)
                 {
                     ValidateFingerprint(fingerprint, nameof(options));
@@ -336,19 +378,25 @@ namespace LicenseSeat
                 ).ConfigureAwait(false);
 
                 operationToken.ThrowIfCancellationRequested();
-                // A denial is the server's decision even when the rest of the
-                // payload fails validation (e.g. product_mismatch carrying the
-                // license's actual, different product): record it first.
-                if (response.Object == "validation_result" && !response.Valid &&
-                    IsAuthoritativeDenial(response.Code))
+                try
                 {
-                    RecordAuthoritativeDenial(
-                        licenseKey,
-                        response.Code!,
-                        SecurityValidation.IsSafeText(response.Message, 1, 4096) ? response.Message : null);
+                    ValidateValidationResponse(response, licenseKey, fingerprint);
                 }
-
-                ValidateValidationResponse(response, licenseKey, fingerprint);
+                catch
+                {
+                    // A denial is authoritative even when another field in the
+                    // response is malformed, but only for the requesting session.
+                    lock (_lock)
+                    {
+                        if (generation == _sessionGeneration && response.Object == "validation_result" &&
+                            !response.Valid && IsAuthoritativeDenial(response.Code) && AppliesToCurrentDevice(licenseKey, fingerprint))
+                        {
+                            RecordAuthoritativeDenial(licenseKey, response.Code!,
+                                SecurityValidation.IsSafeText(response.Message, 1, 4096) ? response.Message : null);
+                        }
+                    }
+                    throw;
+                }
 
                 var result = new ValidationResult
                 {
@@ -365,79 +413,79 @@ namespace LicenseSeat
                     result.ActiveEntitlements = result.License.ActiveEntitlements;
                 }
 
-                var cachedLicense = _cache.GetLicense();
-
-                // Update cache
-                if (cachedLicense != null && cachedLicense.Key == licenseKey)
+                var refreshToken = false;
+                var stopped = false;
+                lock (_lock)
                 {
-                    _cache.UpdateValidation(result);
-                }
-
-                var isCachedLicense = cachedLicense != null && cachedLicense.Key == licenseKey;
-                if (result.Valid)
-                {
-                    _cache.ClearDenial(licenseKey);
-                    if (isCachedLicense)
+                    // A request sent before a reset, replacement or denial
+                    // cannot authorize that newer session or clear its denial.
+                    if (generation != _sessionGeneration)
                     {
-                        // Only the cached license's own validation replaces its
-                        // offline deadline and server-reported expiry.
-                        Interlocked.Exchange(ref _offlineAuthorityUntil, 0);
-                        _cache.SetServerLicenseExpiry(licenseKey, response.License?.ExpiresAt == null
-                            ? 0
-                            : RequireTimestamp(response.License.ExpiresAt, "license expiry timestamp").ToUnixTimeSeconds());
+                        return new ValidationResult { Valid = false, Code = _cache.GetDenial(licenseKey) ?? "superseded" };
                     }
 
-                    _eventBus.Emit(LicenseSeatEvents.ValidationSuccess, result);
-                    _cache.SetLastSeenTimestamp(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-                    if (isCachedLicense && OfflineTokenNeedsRefresh(licenseKey))
+                    // A check for another key or device is a query only.
+                    if (AppliesToCurrentDevice(licenseKey, fingerprint))
                     {
-                        _ = SyncOfflineAssetsAsync(licenseKey, _lifetimeToken);
-                    }
-                }
-                else if (IsAuthoritativeDenial(result.Code))
-                {
-                    // Not entitled (for this version/product/mode) is the
-                    // server's current decision, not a revocation: keep the
-                    // grant, but record the denial so no later outage or
-                    // relaunch lets the offline grant override it.
-                    RecordAuthoritativeDenial(licenseKey, result.Code!, result.Message);
-                    _eventBus.Emit(LicenseSeatEvents.ValidationFailed, result);
-                    StopAutoValidation();
-                    StopHeartbeat();
-                    StopOfflineRefresh();
-                    _currentAutoLicenseKey = null;
-                }
-                else
-                {
-                    // An authoritative online rejection retires the offline
-                    // token, so it cannot outlive the revocation (including
-                    // across a restart, now that tokens persist). Like the
-                    // success path, this applies only to the cached license:
-                    // rejecting an unrelated key must not touch its grant.
-                    if (isCachedLicense || cachedLicense == null)
-                    {
-                        WithdrawOfflineAuthority();
-                        var revokedToken = _cache.GetOfflineToken();
-                        if (revokedToken?.Token != null && isCachedLicense)
+                        var isCachedLicense = _cache.GetLicense() != null;
+                        _cache.UpdateValidation(result, licenseKey, fingerprint);
+                        if (result.Valid)
                         {
-                            // A restored copy of the revoked token is never loaded again.
-                            _cache.RetireTokensIssuedAtOrBefore(revokedToken.Token.Iat);
+                            var wasDenied = _cache.GetDenial(licenseKey) != null;
+                            _cache.ClearDenial(licenseKey);
+                            if (isCachedLicense)
+                            {
+                                if (wasDenied)
+                                {
+                                    StartOfflineRefresh(licenseKey);
+                                }
+
+                                // Only this license's own validation replaces its
+                                // offline deadline and server-reported expiry.
+                                Interlocked.Exchange(ref _offlineAuthorityUntil, 0);
+                                _cache.SetServerLicenseExpiry(licenseKey, response.License?.ExpiresAt == null
+                                    ? 0
+                                    : RequireTimestamp(response.License.ExpiresAt, "license expiry timestamp").ToUnixTimeSeconds());
+                                refreshToken = OfflineTokenNeedsRefresh(licenseKey);
+                            }
+                            _cache.SetLastSeenTimestamp(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
                         }
-
-                        _cache.ClearOfflineToken();
-                        StopAutoValidation();
-                        StopHeartbeat();
-                        StopOfflineRefresh();
-                        _currentAutoLicenseKey = null;
+                        else
+                        {
+                            if (IsAuthoritativeDenial(result.Code))
+                            {
+                                RecordAuthoritativeDenial(licenseKey, result.Code!, result.Message);
+                            }
+                            else
+                            {
+                                // Retire the rejected token even across a restart.
+                                WithdrawOfflineAuthority();
+                                if (isCachedLicense)
+                                {
+                                    // Retire through the online rejection, even if a cached
+                                    // token is absent or its unsigned issue time was edited.
+                                    // The denial also covers a server clock ahead of ours
+                                    // until a matching online success lifts it.
+                                    _cache.SetDenial(licenseKey, "no_offline_license");
+                                    _cache.RetireTokensIssuedAtOrBefore(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                                }
+                                _cache.ClearOfflineToken();
+                            }
+                            StopSessionTimers();
+                            stopped = true;
+                        }
                     }
-
-                    _eventBus.Emit(LicenseSeatEvents.ValidationFailed, result);
                 }
 
+                _eventBus.Emit(result.Valid ? LicenseSeatEvents.ValidationSuccess : LicenseSeatEvents.ValidationFailed, result);
+                if (stopped) _eventBus.Emit(LicenseSeatEvents.AutoValidationStopped, null);
+                if (refreshToken) _ = SyncOfflineAssetsAsync(licenseKey, _lifetimeToken);
                 return result;
             }
             catch (Exception ex)
             {
+                // A subscriber may read status or start another operation immediately.
+                RecordIfAuthoritativeDenial(licenseKey, fingerprint, generation, ex);
                 _eventBus.Emit(LicenseSeatEvents.ValidationError, new { LicenseKey = licenseKey, Error = ex });
                 if (ex is ApiException apiError && (apiError.StatusCode == 401 || apiError.StatusCode == 403))
                 {
@@ -449,37 +497,32 @@ namespace LicenseSeat
                     });
                 }
 
-                if (ex is ApiException deniedError && deniedError.StatusCode != 0 && IsAuthoritativeDenial(deniedError.Code))
-                {
-                    RecordAuthoritativeDenial(licenseKey, deniedError.Code!, deniedError.Message);
-                }
-
-                // Check for offline fallback
                 if (ShouldFallbackToOffline(ex))
                 {
                     operationToken.ThrowIfCancellationRequested();
-                    var offlineResult = await VerifyCachedOfflineAsync(licenseKey, options.DeviceId).ConfigureAwait(false);
-
-                    var cachedLicense = _cache.GetLicense();
-                    if (cachedLicense != null && cachedLicense.Key == licenseKey)
+                    var offlineResult = await VerifyCachedOfflineAsync(licenseKey, options.DeviceId, generation).ConfigureAwait(false);
+                    var stopped = false;
+                    lock (_lock)
                     {
-                        _cache.UpdateValidation(offlineResult);
+                        if (generation != _sessionGeneration)
+                        {
+                            return ValidationResult.OfflineResult(false, _cache.GetDenial(licenseKey) ?? "superseded");
+                        }
+                        if (AppliesToCurrentDevice(licenseKey, fingerprint))
+                        {
+                            _cache.UpdateValidation(offlineResult, licenseKey, fingerprint);
+                            if (!offlineResult.Valid)
+                            {
+                                StopSessionTimers(keepNetworkRecheck: true);
+                                stopped = true;
+                            }
+                        }
                     }
 
-                    if (offlineResult.Valid)
-                    {
-                        _eventBus.Emit(LicenseSeatEvents.ValidationOfflineSuccess, offlineResult);
-                        return offlineResult;
-                    }
-                    else
-                    {
-                        _eventBus.Emit(LicenseSeatEvents.ValidationOfflineFailed, offlineResult);
-                        StopAutoValidation();
-                        StopHeartbeat();
-                        StopOfflineRefresh();
-                        _currentAutoLicenseKey = null;
-                        return offlineResult;
-                    }
+                    _eventBus.Emit(offlineResult.Valid ? LicenseSeatEvents.ValidationOfflineSuccess :
+                        LicenseSeatEvents.ValidationOfflineFailed, offlineResult);
+                    if (stopped) _eventBus.Emit(LicenseSeatEvents.AutoValidationStopped, null);
+                    return offlineResult;
                 }
 
                 throw;
@@ -496,25 +539,37 @@ namespace LicenseSeat
         {
             using var operationCancellation = CreateOperationCancellation(cancellationToken);
             var operationToken = operationCancellation.Token;
-
-            var license = _cache.GetLicense();
+            int installation;
+            License? license;
+            lock (_lock)
+            {
+                installation = _installationGeneration;
+                license = _cache.GetLicense();
+            }
             if (license == null)
             {
                 throw LicenseException.NoActiveLicense();
             }
 
+            // Subscribers receive a mutable notification. Capture the requested
+            // seat first and abandon the request if a subscriber resets the SDK.
+            var request = new DeactivationRequest
+            {
+                LicenseKey = license.Key,
+                Fingerprint = license.DeviceId
+            };
             _eventBus.Emit(LicenseSeatEvents.DeactivationStart, license);
 
             try
             {
-                var request = new DeactivationRequest
+                operationToken.ThrowIfCancellationRequested();
+                if (installation != Volatile.Read(ref _installationGeneration))
                 {
-                    LicenseKey = license.Key,
-                    Fingerprint = license.DeviceId
-                };
+                    throw new LicenseException("The license session changed before deactivation.", "superseded");
+                }
 
-                ValidateLicenseKey(license.Key, "cached license key");
-                ValidateFingerprint(license.DeviceId, "cached device fingerprint");
+                ValidateLicenseKey(request.LicenseKey, "cached license key");
+                ValidateFingerprint(request.Fingerprint, "cached device fingerprint");
 
                 var response = await _apiClient.PostAsync<DeactivationRequest, DeactivationResponse>(
                     $"/products/{EncodePathSegment(_options.ProductSlug!)}/licenses/deactivate",
@@ -525,14 +580,13 @@ namespace LicenseSeat
                 operationToken.ThrowIfCancellationRequested();
                 ValidateDeactivationResponse(response);
 
-                CompleteDeactivation();
-                _eventBus.Emit(LicenseSeatEvents.DeactivationSuccess, null);
+                CompleteDeactivation(installation);
             }
             catch (ApiException ex) when (ShouldTreatDeactivationAsSuccess(ex))
             {
-                // License no longer exists on server - treat as successful deactivation
-                CompleteDeactivation();
-                _eventBus.Emit(LicenseSeatEvents.DeactivationSuccess, null);
+                operationToken.ThrowIfCancellationRequested();
+                // The server confirmed the requested activation is already gone.
+                CompleteDeactivation(installation);
             }
             catch (Exception ex)
             {
@@ -548,7 +602,7 @@ namespace LicenseSeat
         public LicenseStatus GetStatus()
         {
             ThrowIfDisposed();
-            var license = _cache.GetLicense();
+            var license = GetCurrentLicense();
             if (license == null)
             {
                 return LicenseStatus.Inactive();
@@ -558,11 +612,6 @@ namespace LicenseSeat
             if (validation == null)
             {
                 return LicenseStatus.Pending();
-            }
-
-            if (OfflineAuthorityLapsed(validation))
-            {
-                return LicenseStatus.OfflineInvalid("expired");
             }
 
             if (!validation.Valid)
@@ -580,7 +629,7 @@ namespace LicenseSeat
                 DeviceId = license.DeviceId,
                 ActivatedAt = license.ActivatedAt,
                 LastValidated = license.LastValidated,
-                Entitlements = validation.ActiveEntitlements ?? new System.Collections.Generic.List<Entitlement>()
+                Entitlements = validation.ActiveEntitlements?.FindAll(entry => entry.IsActive) ?? new List<Entitlement>()
             };
 
             if (validation.Offline)
@@ -598,7 +647,22 @@ namespace LicenseSeat
         public License? GetCurrentLicense()
         {
             ThrowIfDisposed();
-            return _cache.GetLicense();
+            var license = _cache.GetLicense();
+            var validation = license?.Validation;
+            if (license != null && validation != null && validation.Valid &&
+                (OfflineAuthorityLapsed(validation) || (!validation.Offline && license.IsExpired)))
+            {
+                // Cache reads return a defensive copy. Preserve the identity
+                // for renewal and deactivation, but never project expired access.
+                validation.Valid = false;
+                validation.Code = "expired";
+                validation.Message = "License expired";
+                validation.ActiveEntitlements = null;
+                validation.License = null;
+                license.ActiveEntitlements = null;
+                license.Status = "expired";
+            }
+            return license;
         }
 
         /// <summary>
@@ -609,9 +673,8 @@ namespace LicenseSeat
         public EntitlementStatus CheckEntitlement(string entitlementKey)
         {
             ThrowIfDisposed();
-            var license = _cache.GetLicense();
-            if (license == null || license.Validation == null || !license.Validation.Valid ||
-                OfflineAuthorityLapsed(license.Validation))
+            var license = GetCurrentLicense();
+            if (license == null || license.Validation == null || !license.Validation.Valid)
             {
                 // An invalid validation grants no entitlements, whatever the
                 // rejected response listed.
@@ -654,12 +717,14 @@ namespace LicenseSeat
         public void Reset()
         {
             ThrowIfDisposed();
-            StopAutoValidation();
-            StopHeartbeat();
-            StopOfflineRefresh();
-            WithdrawOfflineAuthority();
-            _cache.Clear();
-            _currentAutoLicenseKey = null;
+            lock (_lock)
+            {
+                _installationGeneration++;
+                WithdrawOfflineAuthority();
+                _cache.Clear();
+                StopSessionTimers();
+            }
+            _eventBus.Emit(LicenseSeatEvents.AutoValidationStopped, null);
             _eventBus.Emit(LicenseSeatEvents.SdkReset, null);
         }
 
@@ -667,17 +732,7 @@ namespace LicenseSeat
         /// Purges any cached license and related offline assets without making a server call.
         /// Useful when responding to logout events or license revocation notifications.
         /// </summary>
-        public void PurgeCachedLicense()
-        {
-            ThrowIfDisposed();
-            WithdrawOfflineAuthority();
-            _cache.Clear();
-            StopAutoValidation();
-            StopHeartbeat();
-            StopOfflineRefresh();
-            _currentAutoLicenseKey = null;
-            _eventBus.Emit(LicenseSeatEvents.SdkReset, null);
-        }
+        public void PurgeCachedLicense() => Reset();
 
         /// <summary>
         /// Tests the configured API credential using a protected, side-effect-free endpoint.
@@ -720,19 +775,31 @@ namespace LicenseSeat
         /// Sends a heartbeat for the current active license.
         /// </summary>
         /// <param name="cancellationToken">Cancellation token.</param>
-        public async Task HeartbeatAsync(CancellationToken cancellationToken = default)
+        public Task HeartbeatAsync(CancellationToken cancellationToken = default)
+            => HeartbeatCoreAsync(null, cancellationToken);
+
+        private async Task HeartbeatCoreAsync(int? installation, CancellationToken cancellationToken)
         {
             using var operationCancellation = CreateOperationCancellation(cancellationToken);
             var operationToken = operationCancellation.Token;
-
-            var license = _cache.GetLicense();
+            int generation;
+            License? license;
+            lock (_lock)
+            {
+                if (installation.HasValue && installation != _installationGeneration)
+                {
+                    return;
+                }
+                generation = _sessionGeneration;
+                license = _cache.GetLicense();
+            }
             if (license == null)
             {
                 Log("No active license for heartbeat");
                 return;
             }
 
-            var deviceId = _cache.GetDeviceId() ?? _options.DeviceId ?? DeviceIdentifier.Generate();
+            var deviceId = license.DeviceId;
             ValidateLicenseKey(license.Key, "cached license key");
             ValidateFingerprint(deviceId, "cached device fingerprint");
             var request = new HeartbeatRequest { LicenseKey = license.Key, Fingerprint = deviceId };
@@ -753,7 +820,7 @@ namespace LicenseSeat
             }
             catch (Exception ex)
             {
-                RecordIfAuthoritativeDenial(license.Key, ex);
+                RecordIfAuthoritativeDenial(license.Key, deviceId, generation, ex);
                 _eventBus.Emit(LicenseSeatEvents.HeartbeatError, new { Error = ex });
                 throw;
             }
@@ -763,59 +830,73 @@ namespace LicenseSeat
         // Auto-Validation
         // ============================================================
 
-        private void StartAutoValidation(string licenseKey)
+        // Bind each callback to the installation it was scheduled for. If a
+        // subscriber resets or replaces it, that callback cannot run for the next one.
+        private bool StartSessionTimers(string licenseKey, int installation)
         {
-            ThrowIfDisposed();
-            StopAutoValidation();
-
-            if (_options.AutoValidateInterval <= TimeSpan.Zero)
-            {
-                return;
-            }
-
-            _currentAutoLicenseKey = licenseKey;
-
-            _validationTimer = new Timer(
-                _ => _ = PerformAutoValidationAsync(),
-                null,
-                _options.AutoValidateInterval,
-                _options.AutoValidateInterval
-            );
-
-            _eventBus.Emit(LicenseSeatEvents.AutoValidationCycle, new
-            {
-                NextRunAt = DateTimeOffset.UtcNow.Add(_options.AutoValidateInterval)
-            });
-        }
-
-        private void StopAutoValidation()
-        {
+            bool scheduled;
             lock (_lock)
             {
-                _validationTimer?.Dispose();
-                _validationTimer = null;
+                if (_disposed || installation != _installationGeneration ||
+                    _cache.GetLicense()?.Key != licenseKey)
+                {
+                    return false;
+                }
+
+                StopSessionTimers();
+                var validate = _options.AutoValidateInterval > TimeSpan.Zero;
+                var heartbeat = _options.HeartbeatInterval > TimeSpan.Zero;
+                if (!_isOnline)
+                {
+                    // Keep disabled checks off. A successful response restores
+                    // the regular timers through HandleNetworkStatusChange.
+                    if (validate || heartbeat)
+                    {
+                        _connectivityTimer = new Timer(
+                            _ => _ = validate
+                                ? PerformAutoValidationAsync(licenseKey, installation)
+                                : PerformHeartbeatAsync(installation),
+                            null, _options.NetworkRecheckInterval, _options.NetworkRecheckInterval);
+                    }
+                    return true;
+                }
+
+                if (validate)
+                {
+                    _validationTimer = new Timer(
+                        _ => _ = PerformAutoValidationAsync(licenseKey, installation),
+                        null, _options.AutoValidateInterval, _options.AutoValidateInterval);
+                }
+                if (heartbeat)
+                {
+                    _heartbeatTimer = new Timer(
+                        _ => _ = PerformHeartbeatAsync(installation),
+                        null, _options.HeartbeatInterval, _options.HeartbeatInterval);
+                }
+                StartOfflineRefresh(licenseKey);
+                scheduled = validate;
             }
 
-            _eventBus.Emit(LicenseSeatEvents.AutoValidationStopped, null);
+            if (scheduled)
+            {
+                _eventBus.Emit(LicenseSeatEvents.AutoValidationCycle, new
+                {
+                    NextRunAt = DateTimeOffset.UtcNow.Add(_options.AutoValidateInterval)
+                });
+            }
+            return installation == Volatile.Read(ref _installationGeneration) && !_disposed;
         }
 
-        private async Task PerformAutoValidationAsync()
+        private async Task PerformAutoValidationAsync(string licenseKey, int installation)
         {
             if (_lifetimeToken.IsCancellationRequested || Interlocked.Exchange(ref _autoValidationRunning, 1) != 0)
             {
                 return;
             }
 
-            var licenseKey = _currentAutoLicenseKey;
-            if (string.IsNullOrEmpty(licenseKey))
-            {
-                Volatile.Write(ref _autoValidationRunning, 0);
-                return;
-            }
-
             try
             {
-                await ValidateAsync(licenseKey!, cancellationToken: _lifetimeToken).ConfigureAwait(false);
+                await ValidateCoreAsync(licenseKey, null, installation, _lifetimeToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested)
             {
@@ -832,7 +913,8 @@ namespace LicenseSeat
                 Volatile.Write(ref _autoValidationRunning, 0);
             }
 
-            if (!_lifetimeToken.IsCancellationRequested)
+            if (!_lifetimeToken.IsCancellationRequested && _isOnline &&
+                installation == Volatile.Read(ref _installationGeneration))
             {
                 _eventBus.Emit(LicenseSeatEvents.AutoValidationCycle, new
                 {
@@ -845,24 +927,6 @@ namespace LicenseSeat
         // Heartbeat Timer
         // ============================================================
 
-        private void StartHeartbeat(string licenseKey)
-        {
-            ThrowIfDisposed();
-            StopHeartbeat();
-
-            if (_options.HeartbeatInterval <= TimeSpan.Zero)
-            {
-                return;
-            }
-
-            _heartbeatTimer = new Timer(
-                _ => _ = PerformHeartbeatAsync(),
-                null,
-                _options.HeartbeatInterval,
-                _options.HeartbeatInterval
-            );
-        }
-
         private void StopHeartbeat()
         {
             lock (_lock)
@@ -872,7 +936,7 @@ namespace LicenseSeat
             }
         }
 
-        private async Task PerformHeartbeatAsync()
+        private async Task PerformHeartbeatAsync(int installation)
         {
             if (_lifetimeToken.IsCancellationRequested || Interlocked.Exchange(ref _heartbeatRunning, 1) != 0)
             {
@@ -881,7 +945,7 @@ namespace LicenseSeat
 
             try
             {
-                await HeartbeatAsync(_lifetimeToken).ConfigureAwait(false);
+                await HeartbeatCoreAsync(installation, _lifetimeToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested)
             {
@@ -908,38 +972,40 @@ namespace LicenseSeat
                 return;
             }
 
-            if (Interlocked.Exchange(ref _offlineSyncRunning, 1) != 0)
+            int generation;
+            string? fingerprint;
+            lock (_lock)
             {
-                // Don't drop the request: the running sync may belong to a
-                // superseded session and discard its token.
-                Volatile.Write(ref _offlineSyncPending, 1);
-                return;
+                generation = _sessionGeneration;
+                var license = _cache.GetLicense();
+                if (_offlineSyncGeneration == generation || license?.Key != licenseKey ||
+                    _cache.GetDenial(licenseKey) != null)
+                {
+                    return;
+                }
+                fingerprint = license.DeviceId;
+                _offlineSyncGeneration = generation;
             }
 
             try
             {
-                do
-                {
-                    Volatile.Write(ref _offlineSyncPending, 0);
-                    await SyncOfflineAssetsOnceAsync(licenseKey, cancellationToken).ConfigureAwait(false);
-                    // A follow-up request is for the current session's license.
-                    licenseKey = _cache.GetLicense()?.Key ?? licenseKey;
-                }
-                while (Volatile.Read(ref _offlineSyncPending) != 0 && !cancellationToken.IsCancellationRequested);
+                await SyncOfflineAssetsOnceAsync(licenseKey, fingerprint, generation, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
-                Volatile.Write(ref _offlineSyncRunning, 0);
+                lock (_lock)
+                {
+                    if (_offlineSyncGeneration == generation) _offlineSyncGeneration = null;
+                }
             }
         }
 
-        private async Task SyncOfflineAssetsOnceAsync(string licenseKey, CancellationToken cancellationToken)
+        private async Task SyncOfflineAssetsOnceAsync(
+            string licenseKey, string? fingerprint, int generation, CancellationToken cancellationToken)
         {
-
-            var generation = Volatile.Read(ref _sessionGeneration);
             try
             {
-                var offlineToken = await GetOfflineTokenAsync(licenseKey, cancellationToken).ConfigureAwait(false);
+                var offlineToken = await GetOfflineTokenAsync(licenseKey, fingerprint, generation, cancellationToken).ConfigureAwait(false);
                 var keyId = offlineToken.Signature!.KeyId!;
                 var publicKey = ResolveTrustedPublicKey(keyId);
                 var fetchedKey = false;
@@ -960,7 +1026,7 @@ namespace LicenseSeat
                 {
                     // Reset, deactivation, a rejection or a newer activation
                     // since this sync started: its token must not be written back.
-                    if (generation != _sessionGeneration)
+                    if (generation != _sessionGeneration || _cache.GetDenial(licenseKey) != null)
                     {
                         Log("Discarding an offline token fetched for a superseded session.");
                         return;
@@ -993,7 +1059,8 @@ namespace LicenseSeat
             }
         }
 
-        private async Task<OfflineTokenResponse> GetOfflineTokenAsync(string licenseKey, CancellationToken cancellationToken)
+        private async Task<OfflineTokenResponse> GetOfflineTokenAsync(
+            string licenseKey, string? fingerprint, int generation, CancellationToken cancellationToken)
         {
             _eventBus.Emit(LicenseSeatEvents.OfflineLicenseFetching, new { LicenseKey = licenseKey });
 
@@ -1002,7 +1069,7 @@ namespace LicenseSeat
                 var request = new OfflineTokenRequest
                 {
                     LicenseKey = licenseKey,
-                    Fingerprint = _cache.GetDeviceId()
+                    Fingerprint = fingerprint
                 };
 
                 ValidateLicenseKey(licenseKey, nameof(licenseKey));
@@ -1026,7 +1093,7 @@ namespace LicenseSeat
             }
             catch (Exception ex)
             {
-                RecordIfAuthoritativeDenial(licenseKey, ex);
+                RecordIfAuthoritativeDenial(licenseKey, fingerprint, generation, ex);
                 _eventBus.Emit(LicenseSeatEvents.OfflineLicenseFetchError, new { LicenseKey = licenseKey, Error = ex });
                 throw;
             }
@@ -1061,9 +1128,8 @@ namespace LicenseSeat
         /// <summary>Test hook: runs after the denial check, before the result is published.</summary>
         internal Action? OfflineVerificationTestHook { get; set; }
 
-        private Task<ValidationResult> VerifyCachedOfflineAsync(string licenseKey, string? requestedFingerprint)
+        private Task<ValidationResult> VerifyCachedOfflineAsync(string licenseKey, string? requestedFingerprint, int generation)
         {
-            var generation = Volatile.Read(ref _sessionGeneration);
             if (!OfflinePolicyIsEnabled())
             {
                 return Task.FromResult(ValidationResult.OfflineResult(false, "offline_disabled"));
@@ -1210,6 +1276,14 @@ namespace LicenseSeat
                     return Task.FromResult(ValidationResult.OfflineResult(false, _cache.GetDenial(licenseKey) ?? "superseded"));
                 }
 
+                // The verified token was cloned before the persisted floor was
+                // refreshed. A different instance may already have retired it.
+                if (_cache.IsRetired(token.Iat))
+                {
+                    Interlocked.Exchange(ref _offlineAuthorityUntil, 0);
+                    return Task.FromResult(ValidationResult.OfflineResult(false, "no_offline_license"));
+                }
+
                 Interlocked.Exchange(ref _offlineAuthorityUntil, authorityUntil);
             }
 
@@ -1267,7 +1341,8 @@ namespace LicenseSeat
                 _offlineRefreshTimer?.Dispose();
                 _offlineRefreshTimer = null;
 
-                if (_disposed || _lifetimeToken.IsCancellationRequested || !OfflinePolicyIsEnabled())
+                if (_disposed || _lifetimeToken.IsCancellationRequested || !OfflinePolicyIsEnabled() ||
+                    _cache.GetDenial(licenseKey) != null)
                 {
                     return;
                 }
@@ -1311,7 +1386,8 @@ namespace LicenseSeat
         {
             // A denial may arrive without a license payload; it is still the
             // server's decision and must be recorded, not discarded.
-            var licenseOptional = !response.Valid && IsAuthoritativeDenial(response.Code);
+            var licenseOptional = !response.Valid && (IsAuthoritativeDenial(response.Code) ||
+                (response.Code != null && InactiveCodes.Contains(response.Code)));
             if (response.Object != "validation_result" || (response.License == null && !licenseOptional))
             {
                 throw InvalidResponse("Validation response is missing its required object or license.");
@@ -1320,6 +1396,10 @@ namespace LicenseSeat
             if (response.License != null)
             {
                 ValidateLicenseData(response.License, licenseKey, requireActive: response.Valid);
+                if (response.License.StartsAt == null && response.Activation != null)
+                {
+                    throw InvalidResponse("An unused license cannot have an activation.");
+                }
             }
 
             if (!response.Valid && !SecurityValidation.IsSafeIdentifier(response.Code, 1, 128))
@@ -1409,6 +1489,7 @@ namespace LicenseSeat
                 case "canceled":
                 case "expired":
                 case "pending":
+                case "not_started":
                 case "suspended":
                     break;
                 default:
@@ -1425,17 +1506,6 @@ namespace LicenseSeat
                     throw InvalidResponse("License response contains an unsupported mode.");
             }
 
-            var startsAt = RequireTimestamp(data.StartsAt, "license start timestamp");
-            DateTimeOffset? expiresAt = null;
-            if (data.ExpiresAt != null)
-            {
-                expiresAt = RequireTimestamp(data.ExpiresAt, "license expiry timestamp");
-                if (expiresAt <= startsAt)
-                {
-                    throw InvalidResponse("License response contains an inconsistent validity window.");
-                }
-            }
-
             if (data.SeatLimit.HasValue && (data.SeatLimit.Value < 1 || data.SeatLimit.Value > 1_000_000))
             {
                 throw InvalidResponse("License response contains an invalid seat limit.");
@@ -1445,6 +1515,31 @@ namespace LicenseSeat
                 (data.SeatLimit.HasValue && data.ActiveSeats > data.SeatLimit.Value))
             {
                 throw InvalidResponse("License response contains an invalid active seat count.");
+            }
+
+            // A term can be revoked, suspended or canceled before the first
+            // activation. Only a negative decision may omit both dates.
+            if (data.Status == "not_started" ||
+                (data.StartsAt == null && (data.Status == "revoked" || data.Status == "suspended" || data.Status == "canceled")))
+            {
+                if (requireActive || data.StartsAt != null || data.ExpiresAt != null ||
+                    data.ActiveSeats != 0 || data.ActiveEntitlements?.Count > 0)
+                {
+                    throw InvalidResponse("An unused license cannot grant access or have an active term.");
+                }
+
+                return;
+            }
+
+            var startsAt = RequireTimestamp(data.StartsAt, "license start timestamp");
+            DateTimeOffset? expiresAt = null;
+            if (data.ExpiresAt != null)
+            {
+                expiresAt = RequireTimestamp(data.ExpiresAt, "license expiry timestamp");
+                if (expiresAt <= startsAt)
+                {
+                    throw InvalidResponse("License response contains an inconsistent validity window.");
+                }
             }
 
             if (requireActive)
@@ -1535,8 +1630,8 @@ namespace LicenseSeat
             }
 
             const long maxLifetimeSeconds = 100L * 366L * 24L * 60L * 60L;
+            // Reject a zero-width validity window even if clock skew is allowed.
             if (token.Iat <= 0 || token.Nbf <= 0 || token.Exp <= 0 ||
-                // nbf < exp strictly: a zero-width window is never valid (cross-SDK contract).
                 token.Iat > token.Nbf || token.Nbf >= token.Exp ||
                 token.Exp - token.Iat > maxLifetimeSeconds ||
                 (token.LicenseExpiresAt.HasValue && token.LicenseExpiresAt.Value < token.Iat) ||
@@ -1698,15 +1793,33 @@ namespace LicenseSeat
             return new ApiException(message, 200, "invalid_response");
         }
 
-        private void CompleteDeactivation()
+        private void CompleteDeactivation(int installation)
         {
-            WithdrawOfflineAuthority();
-            _cache.ClearLicense();
-            _cache.ClearOfflineToken();
-            StopAutoValidation();
+            lock (_lock)
+            {
+                if (installation != _installationGeneration) return;
+                _installationGeneration++;
+                WithdrawOfflineAuthority();
+                _cache.ClearLicense();
+                _cache.ClearOfflineToken();
+                StopSessionTimers();
+            }
+            _eventBus.Emit(LicenseSeatEvents.AutoValidationStopped, null);
+            _eventBus.Emit(LicenseSeatEvents.DeactivationSuccess, null);
+        }
+
+        // Called with _lock held. Notify subscribers only after releasing it.
+        private void StopSessionTimers(bool keepNetworkRecheck = false)
+        {
+            _validationTimer?.Dispose();
+            _validationTimer = null;
             StopHeartbeat();
             StopOfflineRefresh();
-            _currentAutoLicenseKey = null;
+            if (!keepNetworkRecheck)
+            {
+                _connectivityTimer?.Dispose();
+                _connectivityTimer = null;
+            }
         }
 
         private bool ShouldFallbackToOffline(Exception error)
@@ -1783,12 +1896,25 @@ namespace LicenseSeat
             }
         }
 
-        /// <summary>Records <paramref name="error"/> as a denial when it carries an authoritative denial code.</summary>
-        private void RecordIfAuthoritativeDenial(string licenseKey, Exception error)
+        private bool AppliesToCurrentDevice(string licenseKey, string? fingerprint)
         {
-            if (error is ApiException apiError && apiError.StatusCode != 0 && IsAuthoritativeDenial(apiError.Code))
+            var cached = _cache.GetLicense();
+            return cached == null || (cached.Key == licenseKey && cached.DeviceId == fingerprint);
+        }
+
+        /// <summary>Records <paramref name="error"/> as a denial when it carries an authoritative denial code.</summary>
+        private void RecordIfAuthoritativeDenial(string licenseKey, string? fingerprint, int generation, Exception error)
+        {
+            if (error is ApiException apiError && apiError.StatusCode != 0 && apiError.Code != null &&
+                (IsAuthoritativeDenial(apiError.Code) || InactiveCodes.Contains(apiError.Code)))
             {
-                RecordAuthoritativeDenial(licenseKey, apiError.Code!, apiError.Message);
+                lock (_lock)
+                {
+                    if (generation == _sessionGeneration && AppliesToCurrentDevice(licenseKey, fingerprint))
+                    {
+                        RecordAuthoritativeDenial(licenseKey, apiError.Code, apiError.Message);
+                    }
+                }
             }
         }
 
@@ -1807,6 +1933,7 @@ namespace LicenseSeat
                     return;
                 }
 
+                StopOfflineRefresh();
                 // Under the same lock as the offline publish step, so an offline
                 // verification already in flight cannot publish over the denial.
                 _sessionGeneration++;
@@ -1816,9 +1943,27 @@ namespace LicenseSeat
             var cachedLicense = _cache.GetLicense();
             if (cachedLicense != null && cachedLicense.Key == licenseKey)
             {
-                _cache.UpdateValidation(new ValidationResult { Valid = false, Code = normalized, Message = message });
+                _cache.UpdateValidation(new ValidationResult { Valid = false, Code = normalized, Message = message },
+                    licenseKey, cachedLicense.DeviceId);
+                if (InactiveCodes.Contains(normalized))
+                {
+                    // A remote release may arrive when the token is temporarily
+                    // missing or another client already holds it in memory. Publish
+                    // the retirement floor even if this cache has no readable copy.
+                    _cache.RetireTokensIssuedAtOrBefore(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                    _cache.ClearOfflineToken();
+                }
             }
         }
+
+        // A 422 heartbeat can be the first report of a refund, release or
+        // transfer. Retire that device's grant just as a validation would.
+        private static readonly HashSet<string> InactiveCodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "device_not_activated", "activation_not_found", "seat_limit_exceeded", "license_not_found",
+            "revoked", "license_revoked", "expired", "license_expired", "suspended", "license_suspended",
+            "not_active", "license_not_active", "not_started", "license_not_started"
+        };
 
         private static readonly HashSet<string> AuthoritativeDenialCodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -1896,16 +2041,19 @@ namespace LicenseSeat
         {
             switch (error.StatusCode)
             {
-                case 404: // Not found
-                case 410: // Gone
-                    return true;
+                case 404:
+                    // Older servers shared not_found with missing products and routes.
+                    return error.Code == "activation_not_found" ||
+                           (error.Code == "not_found" && error.Message == "Activation not found.");
+
+                case 410:
+                    return error.Code == "activation_not_found" || error.Code == "already_deactivated";
 
                 case 422: // Unprocessable
                     var code = error.Code?.ToLowerInvariant();
                     return code == "revoked" ||
                            code == "already_deactivated" ||
                            code == "not_active" ||
-                           code == "not_found" ||
                            code == "suspended" ||
                            code == "expired";
 
@@ -1916,45 +2064,29 @@ namespace LicenseSeat
 
         private void HandleNetworkStatusChange(bool isOnline)
         {
-            if (_lifetimeToken.IsCancellationRequested)
+            string? licenseKey;
+            int installation;
+            lock (_lock)
             {
-                return;
+                if (_disposed || _isOnline == isOnline)
+                {
+                    return;
+                }
+                _isOnline = isOnline;
+                installation = _installationGeneration;
+                licenseKey = _cache.GetLicense()?.Key;
+                StopSessionTimers();
             }
 
-            var wasOnline = _isOnline;
-            _isOnline = isOnline;
-
-            if (!wasOnline && isOnline)
+            _eventBus.Emit(isOnline ? LicenseSeatEvents.NetworkOnline : LicenseSeatEvents.NetworkOffline, null);
+            if (!isOnline)
             {
-                _eventBus.Emit(LicenseSeatEvents.NetworkOnline, null);
-
-                // Restart auto-validation and heartbeat if we have a license
-                if (!string.IsNullOrEmpty(_currentAutoLicenseKey))
-                {
-                    if (_validationTimer == null)
-                    {
-                        StartAutoValidation(_currentAutoLicenseKey!);
-                    }
-                    if (_heartbeatTimer == null)
-                    {
-                        StartHeartbeat(_currentAutoLicenseKey!);
-                    }
-                }
-
-                // Sync offline assets
-                var license = _cache.GetLicense();
-                if (license != null && OfflinePolicyIsEnabled())
-                {
-                    _ = SyncOfflineAssetsAsync(license.Key, _lifetimeToken);
-                    StartOfflineRefresh(license.Key);
-                }
+                _eventBus.Emit(LicenseSeatEvents.AutoValidationStopped, null);
             }
-            else if (wasOnline && !isOnline)
+
+            if (!string.IsNullOrEmpty(licenseKey))
             {
-                _eventBus.Emit(LicenseSeatEvents.NetworkOffline, null);
-                StopAutoValidation();
-                StopHeartbeat();
-                StopOfflineRefresh();
+                StartSessionTimers(licenseKey!, installation);
             }
         }
 
@@ -2051,10 +2183,11 @@ namespace LicenseSeat
 
             _lifetimeCancellation.Cancel();
 
-            StopAutoValidation();
-            StopHeartbeat();
-            StopOfflineRefresh();
-            _connectivityTimer?.Dispose();
+            lock (_lock)
+            {
+                StopSessionTimers();
+            }
+            _eventBus.Emit(LicenseSeatEvents.AutoValidationStopped, null);
             _apiClient.Dispose();
 
             _eventBus.Emit(LicenseSeatEvents.SdkDestroyed, null);

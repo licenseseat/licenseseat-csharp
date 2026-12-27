@@ -3,6 +3,11 @@ using System.Text.Json;
 
 namespace LicenseSeat.Tests;
 
+// The Linux first-install scenarios temporarily change process-wide folder settings.
+[CollectionDefinition("File license store", DisableParallelization = true)]
+public sealed class FileLicenseStoreTestGroup { }
+
+[Collection("File license store")]
 public sealed class FileLicenseStoreTests : IDisposable
 {
     private readonly string _directory = Path.Combine(Path.GetTempPath(), "licenseseat-tests", Guid.NewGuid().ToString("N"));
@@ -94,6 +99,78 @@ public sealed class FileLicenseStoreTests : IDisposable
         Assert.Empty(Directory.GetFiles(_directory, "*.tmp"));
     }
 
+#if NET9_0_OR_GREATER
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void ForApplication_FreshLinuxProfileCreatesDirectoriesOnFirstWrite(bool useXdg, bool hasLocal)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+
+        var home = Path.Combine(_directory, "home");
+        Directory.CreateDirectory(home, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var data = useXdg ? Path.Combine(home, "custom", "data") : Path.Combine(home, ".local", "share");
+        if (hasLocal) Directory.CreateDirectory(Path.Combine(home, ".local"));
+        var store = ForProfile(home, useXdg ? data : null);
+        Assert.Equal(Path.Combine(data, "SampleApp", "LicenseSeat"), store.Directory);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(hasLocal ? Path.Combine(home, ".local") : home));
+
+        store.Write("sample", "{}");
+        Assert.Equal("{}", ForProfile(home, useXdg ? data : null).Read("sample"));
+    }
+
+    [Fact]
+    public void ForApplication_MissingLinuxDataDoesNotCreateOrRedirectAnUnsafeHome()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+
+        var home = Path.Combine(_directory, "home");
+        var outside = Path.Combine(_directory, "outside");
+        Assert.Throws<InvalidOperationException>(() => ForProfile(home, null));
+        Assert.False(Directory.Exists(home));
+
+        Directory.CreateDirectory(home, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        Directory.CreateDirectory(outside);
+        Assert.Throws<InvalidOperationException>(() => ForProfile(home, Path.Combine(outside, "missing")));
+        Directory.CreateSymbolicLink(Path.Combine(home, ".local"), outside);
+        Assert.Throws<InvalidOperationException>(() => ForProfile(home, null));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(outside));
+
+        var missing = Path.Combine(home, "missing");
+        const UnixFileMode privateHome = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        try
+        {
+            File.SetUnixFileMode(home, privateHome | UnixFileMode.OtherWrite);
+            Assert.Throws<InvalidOperationException>(() => ForProfile(home, missing));
+            File.SetUnixFileMode(home, privateHome & ~UnixFileMode.UserWrite);
+            Assert.Throws<InvalidOperationException>(() => ForProfile(home, missing));
+            Assert.False(Directory.Exists(missing));
+        }
+        finally
+        {
+            File.SetUnixFileMode(home, privateHome);
+        }
+    }
+
+    private static FileLicenseStore ForProfile(string home, string? xdg)
+    {
+        var oldHome = Environment.GetEnvironmentVariable("HOME");
+        var oldData = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+        try
+        {
+            Environment.SetEnvironmentVariable("HOME", home);
+            Environment.SetEnvironmentVariable("XDG_DATA_HOME", xdg);
+            return FileLicenseStore.ForApplication("SampleApp");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HOME", oldHome);
+            Environment.SetEnvironmentVariable("XDG_DATA_HOME", oldData);
+        }
+    }
+#endif
+
     [Fact]
     public void ForApplication_UsesLocalNonRoamingApplicationData()
     {
@@ -101,7 +178,7 @@ public sealed class FileLicenseStoreTests : IDisposable
 
         Assert.Equal(
             Path.GetFullPath(Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify),
                 "MatchEcho",
                 "LicenseSeat")),
             store.Directory);

@@ -2,6 +2,31 @@
 
 All notable changes to the LicenseSeat C# SDK will be documented in this file.
 
+## [Unreleased]
+
+## [0.7.0] - 2026-12-27
+
+### Security
+
+- Require `System.Text.Json` 10.0.16 or later to address [GHSA-jhxf-6qff-p2jg](https://github.com/advisories/GHSA-jhxf-6qff-p2jg) and [GHSA-mr7c-36pq-2g89](https://github.com/advisories/GHSA-mr7c-36pq-2g89).
+
+### Added
+
+- Configure `SoftwareVersion` independently of telemetry for activation, validation, heartbeats and offline-grant requests in .NET and Unity. Online updates entitlements retain optional inclusive minimum and exclusive upper versions.
+- The desktop sample demonstrates restore, activation and explicit deactivation.
+
+### Fixed
+
+- A waiting key now returns `not_started` on validation. Unused keys revoked, suspended or canceled before activation also surface the server's refusal without requiring an invented start date.
+- A reset in a seat operation’s start callback stops that request before it reaches the server. Editing the deactivation notification cannot change the targeted seat.
+- A remote seat release retires a cached grant held by another SDK instance when the token file is temporarily unavailable.
+- Keep a server refusal effective while storage is unopened or offline. A retired grant cannot be restored by editing its cached timestamp.
+- During deactivation, clear the local seat and offline token on HTTP 404 with `activation_not_found`. Keep support for the exact legacy `not_found` and `Activation not found.` pair. Other 404s preserve the session.
+- Resume enabled background checks after a network outage. The configured recheck interval now drives recovery for an installed license. Disabled checks stay off. A reset during initialization or timer setup cancels further work for that installation.
+- Ignore delayed validation, heartbeat, token and seat replies after a session is replaced or cleared. An activation overtaken by a reset raises `LicenseException` with code `superseded`. Check the current seat record before retrying an interrupted operation.
+- Keep activation entitlements and refresh license data during validation. An explicit check for a different key or device no longer replaces the active session.
+- Recheck running license and entitlement expiry when reading status. A remote seat release or other authoritative rejection prevents cached offline access after a restart.
+
 ## [0.6.0] - 2026-11-06
 
 ### Security

@@ -64,10 +64,11 @@ namespace LicenseSeat
             WriteIndented = false
         };
 
-        // Serializes read-merge-write of the rollback floor between cache
-        // instances in this process that share a store (keyed by store
-        // identity + entry name).
-        private static readonly ConcurrentDictionary<string, object> FloorLocks = new ConcurrentDictionary<string, object>(StringComparer.Ordinal);
+        // A store's display string cannot uniquely identify a file. Serialize
+        // updates to the same entry name in this process, including aliases
+        // via symlinks, case or trailing separators. Different namespaces
+        // can still update independently.
+        private static readonly ConcurrentDictionary<string, object> FloorLocks = new ConcurrentDictionary<string, object>(StringComparer.OrdinalIgnoreCase);
 
         private readonly object _lock = new object();
         private readonly string _prefix;
@@ -150,7 +151,7 @@ namespace LicenseSeat
             lock (_lock)
             {
                 _license = CloneLicense(license);
-                _serverLicenseExpiresAt = 0;
+                _serverLicenseExpiresAt = license.ExpiresAt?.ToUnixTimeSeconds() ?? 0;
                 PersistLicenseRecord();
             }
         }
@@ -237,6 +238,32 @@ namespace LicenseSeat
                     return false;
                 }
 
+                if (_license == null && _store != null)
+                {
+                    // Hydration can fail transiently. Recover only the key for
+                    // this comparison, never a license or grant from this read.
+                    var saved = Load<LicenseRecord>(LicenseEntry, out _, out var present);
+                    if (saved != null && saved.Version == RecordVersion &&
+                        SecurityValidation.IsAsciiPrintable(saved.Key, 1, 512))
+                    {
+                        if (!string.Equals(saved.Key, licenseKey, StringComparison.Ordinal))
+                        {
+                            return false;
+                        }
+                    }
+                    else if (present)
+                    {
+                        // We cannot identify which of two denied keys owns the
+                        // persisted token. Never let replacing the single denial
+                        // make that token usable after a relaunch.
+                        var previous = Load<DenialRecord>(DenialEntry, out _, out var hasPrevious);
+                        if (hasPrevious && !string.Equals(previous?.LicenseKey, licenseKey, StringComparison.Ordinal))
+                        {
+                            Remove(OfflineTokenEntry);
+                        }
+                    }
+                }
+
                 _denial = new DenialRecord { Version = RecordVersion, LicenseKey = licenseKey, Code = code };
                 if (_store != null && !Persist(DenialEntry, JsonSerializer.Serialize(_denial, JsonOptions)))
                 {
@@ -310,7 +337,7 @@ namespace LicenseSeat
 
         /// <summary>Updates validation state using defensive copies.</summary>
         /// <remarks>Validation state is never persisted.</remarks>
-        public void UpdateValidation(ValidationResult result)
+        public void UpdateValidation(ValidationResult result, string? key = null, string? device = null)
         {
             if (result == null)
             {
@@ -319,12 +346,21 @@ namespace LicenseSeat
 
             lock (_lock)
             {
-                if (_license == null)
+                if (_license == null || (key != null && (_license.Key != key || _license.DeviceId != device)))
                 {
                     return;
                 }
 
                 var clonedResult = Clone(result);
+                if (clonedResult.Valid && !clonedResult.Offline && clonedResult.License != null)
+                {
+                    // Carry an updated expiry, plan and metadata through to
+                    // status reads without losing the activation identity.
+                    var fresh = CloneLicense(clonedResult.License);
+                    fresh.DeviceId = _license.DeviceId;
+                    fresh.ActivatedAt = _license.ActivatedAt;
+                    _license = fresh;
+                }
                 _license.Validation = clonedResult;
                 _license.LastValidated = DateTimeOffset.UtcNow;
                 _license.ActiveEntitlements = clonedResult.ActiveEntitlements == null
@@ -522,13 +558,22 @@ namespace LicenseSeat
             }
         }
 
+        internal bool IsRetired(long issuedAt)
+        {
+            lock (_lock)
+            {
+                return issuedAt <= _retiredTokenIat;
+            }
+        }
+
+        internal object FloorLock => _store == null
+            ? _lock
+            : FloorLocks.GetOrAdd(EntryName(LastSeenEntry), _ => new object());
+
         // Monotonic read-merge-write of the floor record: both values only grow.
         private void UpdateFloor(long lastSeen, long retiredIat)
         {
-            var floorLock = _store == null
-                ? _lock
-                : FloorLocks.GetOrAdd(_store.ToString() + "|" + EntryName(LastSeenEntry), _ => new object());
-            lock (floorLock)
+            lock (FloorLock)
             {
                 lock (_lock)
                 {

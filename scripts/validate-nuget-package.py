@@ -15,7 +15,7 @@ EXPECTED_DEPENDENCIES = {
     "BouncyCastle.Cryptography": "2.7.0",
     "Microsoft.Extensions.DependencyInjection.Abstractions": "10.0.14",
     "Microsoft.Extensions.Options": "10.0.14",
-    "System.Text.Json": "10.0.14",
+    "System.Text.Json": "10.0.16",
 }
 
 EXPECTED_FILES = {

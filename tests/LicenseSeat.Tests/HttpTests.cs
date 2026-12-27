@@ -101,6 +101,58 @@ public class HttpTests
             Assert.Equal("https://api.test.com/test", mockHttp.LastGetUrl);
         }
 
+        [Theory]
+        [InlineData("activate", true)]
+        [InlineData("validate", true)]
+        [InlineData("machine-file", true)]
+        [InlineData("offline-token", true)]
+        [InlineData("heartbeat", true)]
+        [InlineData("deactivate", false)]
+        public async Task PostAsync_ExplicitVersionIsIndependentOfTelemetry(string action, bool versioned)
+        {
+            var options = CreateOptions();
+            options.SoftwareVersion = "3.2.1";
+            options.AppVersion = "4.1";
+            options.TelemetryEnabled = false;
+            var mock = new MockHttpClientAdapter();
+            mock.SetupPost((_, _) => new HttpResponse(200, "{\"valid\":false,\"code\":\"version_not_entitled\"}"));
+            using var client = new ApiClient(options, mock);
+            var result = await client.PostAsync<ValidationRequest, ValidationResult>(
+                "/products/test-product/licenses/" + action, new ValidationRequest { LicenseKey = "test-key" });
+            Assert.False(result.Valid);
+            Assert.Equal("version_not_entitled", result.Code);
+            using var body = System.Text.Json.JsonDocument.Parse(mock.LastPostBody!);
+            Assert.False(body.RootElement.TryGetProperty("telemetry", out _));
+            Assert.Equal(versioned, body.RootElement.TryGetProperty("software_version", out var version));
+            if (versioned)
+            {
+                Assert.Equal("3.2.1", version.GetString());
+            }
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData("1 2")]
+        [InlineData("3\n2")]
+        [InlineData("été")]
+        public void InvalidSoftwareVersionIsRejected(string version)
+        {
+            var options = CreateOptions();
+            options.SoftwareVersion = version;
+            Assert.Throws<InvalidOperationException>(options.Validate);
+        }
+
+        [Fact]
+        public void LicenseResponsePreservesOptionalVersionBounds()
+        {
+            var data = System.Text.Json.JsonSerializer.Deserialize<LicenseData>(
+                "{\"key\":\"key\",\"active_entitlements\":[{\"key\":\"updates\",\"minimum_version\":\"3.2\",\"below_version\":\"4\"}]}");
+            var license = License.FromLicenseData(data!);
+            var updates = Assert.Single(license.ActiveEntitlements!);
+            Assert.Equal("3.2", updates.MinimumVersion);
+            Assert.Equal("4", updates.BelowVersion);
+        }
+
         [Fact]
         public async Task PostAsync_Success_ReturnsDeserializedResponse()
         {
