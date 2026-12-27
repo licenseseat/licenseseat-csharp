@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using LicenseSeat;
 
@@ -29,12 +30,13 @@ internal static class DesktopStartup
 
         // A restored activation is pending. Only validation can grant access.
         var result = await client.ValidateAsync(license.Key).ConfigureAwait(false);
-        var setup = offlineSetup?.Task;
+        var setup = offlineSetup;
         if (result.Valid && setup != null)
         {
-            // Disposing the client on exit would cancel a request still in flight.
-            var finished = await Task.WhenAny(setup, Task.Delay(TimeSpan.FromSeconds(10))).ConfigureAwait(false);
-            if (finished != setup || !await setup.ConfigureAwait(false))
+            // A timeout ends this wait. Dispose the timer as soon as setup finishes.
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var registration = timeout.Token.Register(() => setup.TrySetResult(false));
+            if (!await setup.Task.ConfigureAwait(false))
             {
                 Console.WriteLine("Offline setup did not finish. Retry online before relying on an offline restart.");
             }
